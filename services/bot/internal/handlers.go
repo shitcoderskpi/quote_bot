@@ -9,6 +9,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +25,32 @@ import (
 
 var avatarClient = &http.Client{Timeout: 10 * time.Second}
 
+type senderIndexer map[int64]uint32
+
+const botAPIDataDir = "/data"
+
+func readLocalFile(token, filePath string) ([]byte, bool) {
+	p := filePath
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(botAPIDataDir, token, filepath.Clean("/"+filePath))
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		log.Printf("avatar: read %q: %v", p, err)
+		return nil, false
+	}
+	return data, true
+}
+
+func (s senderIndexer) of(userID int64) uint32 {
+	if idx, ok := s[userID]; ok {
+		return idx
+	}
+	idx := uint32(len(s))
+	s[userID] = idx
+	return idx
+}
+
 func startHandler(b *gotgbot.Bot, ctx *ext.Context) error {
 	_, err := ctx.EffectiveMessage.Reply(b, fmt.Sprintf("Hello, <b>%s</b>!", html.EscapeString(ctx.EffectiveUser.FirstName)), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
 	return err
@@ -35,11 +63,12 @@ func optionalString(s string) *string {
 	return new(s)
 }
 
-func optionalInt32(v *int) *int32 {
+func optionalUint32(v *int) *uint32 {
 	if v == nil {
 		return nil
 	}
-	return new(int32(*v))
+	u := uint32(*v)
+	return &u
 }
 
 func userAvatar(b *gotgbot.Bot, userID int64) []byte {
@@ -48,16 +77,22 @@ func userAvatar(b *gotgbot.Bot, userID int64) []byte {
 		log.Printf("Failed to get profile photos for user %d: %v", userID, err)
 		return nil
 	}
-	if photos.TotalCount == 0 {
+	if photos.TotalCount == 0 || len(photos.Photos) == 0 || len(photos.Photos[0]) == 0 {
 		log.Printf("User %d does not have any photos", userID)
 		return nil
 	}
 
-	file, err := b.GetFile(photos.Photos[0][0].FileId, nil)
+	sizes := photos.Photos[0]
+	file, err := b.GetFile(sizes[0].FileId, nil)
 	if err != nil {
 		log.Printf("Failed to get profile photo file for user %d: %v", userID, err)
 		return nil
 	}
+
+	if data, ok := readLocalFile(b.Token, file.FilePath); ok {
+		return data
+	}
+	log.Printf("avatar: local read failed for %q, trying HTTP", file.FilePath)
 
 	resp, err := avatarClient.Get(file.URL(b, nil))
 	if err != nil {
@@ -65,8 +100,7 @@ func userAvatar(b *gotgbot.Bot, userID int64) []byte {
 		return nil
 	}
 	defer func(Body io.ReadCloser) {
-		err := Body.Close()
-		if err != nil {
+		if err := Body.Close(); err != nil {
 			log.Printf("Failed to close response body reader: %v", err)
 		}
 	}(resp.Body)
@@ -86,25 +120,34 @@ func userAvatar(b *gotgbot.Bot, userID int64) []byte {
 
 func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 	return func(b *gotgbot.Bot, ctx *ext.Context) error {
+		const maxQuoteMessages = 50
 		msg := ctx.EffectiveMessage
 		var dpi *int
+		count := 1
 		theme := "light"
 
 		args := ctx.Args()
 		if len(args) > 1 {
 			for _, arg := range args[1:] {
 				argLower := strings.ToLower(arg)
-				if argLower == "dark" || argLower == "light" {
+				switch {
+				case argLower == "dark" || argLower == "light":
 					theme = argLower
-				} else {
+				case strings.HasPrefix(argLower, "x"):
+					n, err := strconv.Atoi(argLower[1:])
+					if err != nil || n < 1 {
+						_, _ = msg.Reply(b, "Message count must look like `xN` e.g. `x3`.", nil)
+						return nil
+					}
+					count = min(n, maxQuoteMessages)
+				default:
 					parsed, err := strconv.Atoi(argLower)
-					if err == nil {
-						parsed = max(min(parsed, 72), 300)
-						dpi = &parsed
-					} else {
+					if err != nil {
 						_, _ = msg.Reply(b, "DPI must be an integer, or theme must be 'dark'/'light'.", nil)
 						return nil
 					}
+					parsed = min(max(parsed, 72), 300)
+					dpi = &parsed
 				}
 			}
 		}
@@ -112,62 +155,62 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 		reply := msg.ReplyToMessage
 		if reply == nil {
 			_, _ = msg.Reply(b, "Please specify a message for quote generation", nil)
-			return nil
+			return nillog
 		}
 		if reply.From == nil {
 			_, _ = msg.Reply(b, "Can't quote messages without an author", nil)
 			return nil
 		}
 
-		chatMember, err := b.GetChatMember(reply.Chat.Id, reply.From.Id, nil)
-		if err != nil {
-			log.Printf("Failed to get chat member: %v", err)
-		}
+		msgs, tags := quotedMessages(b, reply, count)
 
-		userStatus := ""
-		customTitle := ""
-		if chatMember != nil {
-			userStatus = chatMember.GetStatus()
-			if admin, ok := chatMember.(gotgbot.ChatMemberAdministrator); ok {
-				customTitle = admin.CustomTitle
-			}
-			if owner, ok := chatMember.(gotgbot.ChatMemberOwner); ok {
-				customTitle = owner.CustomTitle
+		userTag := map[int64]string{}
+		for _, m := range msgs {
+			if m.From != nil && tags[m.MessageId] != "" {
+				userTag[m.From.Id] = tags[m.MessageId]
 			}
 		}
-		if userStatus == "" {
-			userStatus = "member"
+
+		cache := newSenderCache(b, reply.Chat.Id)
+		var qmsgs []*pb.QuoteMessage
+		var senderOf []*sender
+
+		for _, m := range msgs {
+			if m.From == nil {
+				continue
+			}
+			text, ents := messageText(&m)
+			if text == "" {
+				continue
+			}
+			s := cache.get(m.From, userTag[m.From.Id])
+			senderOf = append(senderOf, s)
+			qmsgs = append(qmsgs, &pb.QuoteMessage{
+				MessageId: m.MessageId,
+				Author:    s.author,
+				Content:   text,
+				Entities:  convertEntities(text, ents),
+			})
+		}
+		if len(qmsgs) == 0 {
+			_, _ = msg.Reply(b, "Nothing to quote: no text messages found.", nil)
+			return nil
 		}
 
-		avatar := userAvatar(b, reply.From.Id)
-
-		var text string
-		var entities []gotgbot.MessageEntity
-		if reply.Text != "" {
-			text = reply.Text
-			entities = reply.Entities
-		} else if reply.Caption != "" {
-			text = reply.Caption
-			entities = reply.CaptionEntities
+		for i, qm := range qmsgs {
+			if i+1 == len(qmsgs) || senderOf[i+1] != senderOf[i] {
+				qm.Image = senderOf[i].avatar
+			}
 		}
 
-		convertedEntities := convertEntities(text, entities)
-
-		serializableMsg := &pb.SerializableMessage{
-			GradId:     int32(reply.From.Id % 7),
-			Username:   reply.From.FirstName,
-			UserStatus: optionalString(customTitle),
-			UserRole:   new(userStatus),
-			Content:    text,
-			Entities:   convertedEntities,
-			Image:      avatar,
-			MessageId:  reply.MessageId,
-			ChatId:     reply.Chat.Id,
-			Dpi:        optionalInt32(dpi),
-			Theme:      theme,
+		quoteReq := &pb.QuoteRequest{
+			ChatId:   reply.Chat.Id,
+			Theme:    theme,
+			Dpi:      optionalUint32(dpi),
+			Messages: qmsgs,
 		}
 
-		pbData, err := proto.Marshal(serializableMsg)
+		pbData, err := proto.Marshal(quoteReq)
 		if err != nil {
 			log.Printf("Failed to marshal proto: %v", err)
 			return err
