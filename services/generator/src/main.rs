@@ -7,6 +7,7 @@ use steel::SteelErr;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vello::Scene;
+use webpx::{Encoder, Preset, Unstoppable};
 use crate::renderer::SceneTask;
 use crate::templater::Templater;
 
@@ -63,17 +64,18 @@ async fn process_job(
     };
     info!("Rendered {}x{}", w, h);
 
-    let mut webp_data = std::io::Cursor::new(&mut *webp_buf);
-    let img_buf = image::RgbaImage::from_raw(w, h, pixels)
-        .ok_or("Failed to create RgbaImage from raw pixels")?;
-    img_buf.write_to(&mut webp_data, image::ImageFormat::WebP)?;
+    let webp_data = Encoder::new_rgba(pixels.as_slice(), w, h)
+        .preset(Preset::Text)
+        .lossless(true)
+        .method(0)
+        .encode(Unstoppable)?;
 
     let result_img = proto::quote::ResultImage {
-        image: std::mem::take(webp_buf),
+        image: webp_data,
         message_id: input_msg.message_id,
         chat_id: input_msg.chat_id,
     };
-    
+
     pb_buf.clear();
     result_img.encode(pb_buf)?;
 

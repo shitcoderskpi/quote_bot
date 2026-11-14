@@ -15,6 +15,14 @@ use steel::rvals::{FromSteelVal, IntoSteelVal, SteelVal};
 use steel::steel_vm::engine::Engine;
 use steel::steel_vm::register_fn::RegisterFn;
 use taffy::prelude::*;
+use vello::peniko::ImageBrush;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+use crate::templater::image::SteelImage;
+use crate::templater::types::TextMod::Weight;
+use super::types::*;
 use vello::peniko::{Color, ImageBrush};
 
 pub fn register_all(engine: &mut Engine) {
@@ -704,20 +712,22 @@ fn fn_make_image(data: SteelVal, args: SteelVal) -> Result<SchemeNode, SteelErr>
         })))));
     }
 
-    let img = image::load_from_memory(image.as_slice())
-        .map_err(|e| SteelErr::new(
-            ErrorKind::Generic,
-            format!("image: failed to decode image: {}", e)
-        ))?;
-    let rgba = img.to_rgba8();
-    let (w, h) = (rgba.width(), rgba.height());
+    // TODO: cache
+    let options: DecoderOptions = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(image.as_slice()), options);
+    decoder.decode_headers().map_err(|e| format!("decoder headers error: {}", e))?;
+    let info = decoder.info().unwrap();
+    let rgb = decoder.decode()
+        .map_err(|e| format!("image: failed to decode image: {}", e))?;
 
     let vello_image = vello::peniko::ImageData {
-        data: vello::peniko::Blob::new(Arc::new(rgba.into_raw())),
+        data: vello::peniko::Blob::new(Arc::new(rgb)),
         format: vello::peniko::ImageFormat::Rgba8,
         alpha_type: vello::peniko::ImageAlphaType::Alpha,
-        width: w,
-        height: h,
+        width: info.width as u32,
+        height: info.height as u32,
     };
     let image_brush = Arc::new(ImageBrush::new(vello_image));
 
@@ -1656,13 +1666,26 @@ mod tests {
         assert!(matches!(node.content, Content::Shape { ref stroke, .. } if stroke.is_some()));
     }
 
+    fn solid_jpeg(width: u16, height: u16, rgb: [u8; 3]) -> Vec<u8> {
+        let pixels: Vec<u8> = rgb
+            .iter()
+            .copied()
+            .cycle()
+            .take(width as usize * height as usize * 3)
+            .collect();
+
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 100)
+            .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        out
+    }
+
     #[test]
     fn make_image_valid() {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
-        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let jpeg = solid_jpeg(1, 1, [255, 0, 0]);
 
-        let data = SteelImage::new(buf.into_inner().into_boxed_slice()).into_steelval();
+        let data = SteelImage::new(Box::new(jpeg)).into_steelval();
         let args = make_steel_list(vec![]);
         let result = fn_make_image(data, args).unwrap();
         let node = result.0.take().unwrap();
@@ -1671,12 +1694,10 @@ mod tests {
 
     #[test]
     fn make_image_with_clip() {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255]));
-        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let jpeg = solid_jpeg(2, 2, [0, 0, 255]);
 
-        let clip = SteelShapeKind::with_size(ShapeKind::Circle, 50.0, 50.0);
-        let data = SteelImage::new(buf.into_inner().into_boxed_slice()).into_steelval();
+        let clip = SchemeShapeKind::with_size(ShapeKind::Circle, 50.0, 50.0);
+        let data = SteelImage::new(Box::new(jpeg)).into_steelval();
         let args = make_steel_list(vec![clip.into_steelval().unwrap()]);
         let result = fn_make_image(data, args).unwrap();
         let node = result.0.take().unwrap();
