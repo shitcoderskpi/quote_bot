@@ -73,8 +73,8 @@ async fn process_job(
 
     let result_img = proto::quote::ResultImage {
         image: webp_data,
-        message_id: input_msg.message_id,
-        chat_id: input_msg.chat_id,
+        message_id,
+        chat_id
     };
 
     pb_buf.clear();

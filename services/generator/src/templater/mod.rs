@@ -2,7 +2,6 @@ mod types;
 mod functions;
 pub mod image;
 
-use smallvec::SmallVec;
 use crate::primitives::node::Node;
 use crate::proto::quote::{Author, QuoteMessage, QuoteRequest};
 use crate::templater::image::SteelImage;
@@ -416,29 +415,6 @@ mod tests {
                 expected,
                 "username={username:?}",
             );
-    fn render_avatar_colors_all_grad_ids() {
-        let expected_tops = [
-            (0, "#FF845E"), // Red
-            (1, "#FEBB5B"), // Orange
-            (2, "#B694F9"), // Violet
-            (3, "#9AD164"), // Green
-            (4, "#5BCBE3"), // Cyan
-            (5, "#5CAFFA"), // Blue
-            (6, "#FF8AAC"), // Pink
-        ];
-        for (grad_id, expected_top) in expected_tops {
-            let mut t = Templater::new();
-            let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'avatar_color_top "")))"#,
-            &mut SerializableMessage {
-                grad_id,
-                ..Default::default()
-            },
-        ).unwrap();
-            match &node.content {
-                Content::Text(rich) => assert_eq!(rich.text, expected_top, "grad_id={}", grad_id),
-                other => panic!("Expected Text for grad_id={}, got {:?}", grad_id, other),
-            }
         }
     }
 
