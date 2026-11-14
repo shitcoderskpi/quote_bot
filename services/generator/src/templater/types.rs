@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use crate::primitives::node::{Node, Style};
 use crate::primitives::paint::Paint;
 use crate::primitives::shape::ShapeKind;
@@ -149,8 +151,8 @@ impl StyleMod {
     pub fn apply(&self, style: &mut Style) {
         match self {
             StyleMod::Direction(d) => style.layout.flex_direction = *d,
-            StyleMod::AlignItems(a) => style.layout.align_items = *a,
-            StyleMod::JustifyContent(j) => style.layout.justify_content = *j,
+            StyleMod::AlignItems(a) => style.layout.align_items = a.unwrap_or_default(),
+            StyleMod::JustifyContent(j) => style.layout.justify_content = j.unwrap_or_default(),
             StyleMod::Display(d) => style.layout.display = *d,
             StyleMod::Position(p) => style.layout.position = *p,
             StyleMod::Width(d) => style.layout.size.width = d.to_dimension(),
@@ -273,11 +275,11 @@ pub enum ShapeMod {
 impl Custom for ShapeMod {}
 
 #[derive(Clone, Debug)]
-pub struct SchemeNode(pub Node);
+pub struct SchemeNode(pub Rc<RefCell<Option<Node>>>);
 impl Custom for SchemeNode {}
 
 #[derive(Clone, Debug)]
-pub struct SchemeStyle(pub Style);
+pub struct SchemeStyle(pub Rc<RefCell<Option<Style>>>);
 impl Custom for SchemeStyle {}
 
 #[derive(Clone, Debug)]
@@ -285,11 +287,32 @@ pub struct SchemeRichText(pub RichText);
 impl Custom for SchemeRichText {}
 
 #[derive(Clone, Debug, Default)]
-pub struct TextContext {
-    pub content: String,
-    pub entities: Vec<crate::proto::quote::Entity>,
+pub struct TextEntities(pub Box<[crate::proto::quote::Entity]>);
+impl Custom for TextEntities {}
+
+impl IntoIterator for TextEntities {
+    type Item = crate::proto::quote::Entity;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_vec().into_iter()
+    }
 }
-impl Custom for TextContext {}
+
+impl<'a> IntoIterator for &'a TextEntities {
+    type Item = &'a crate::proto::quote::Entity;
+    type IntoIter = std::slice::Iter<'a, crate::proto::quote::Entity>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl TextEntities {
+    pub fn as_slice(&self) -> &[crate::proto::quote::Entity] {
+        &self.0
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -369,14 +392,14 @@ mod tests {
     fn style_mod_align_items() {
         let mut style = Style::default();
         StyleMod::AlignItems(Some(AlignItems::CENTER)).apply(&mut style);
-        assert_eq!(style.layout.align_items, Some(AlignItems::CENTER));
+        assert_eq!(style.layout.align_items, AlignItems::CENTER);
     }
 
     #[test]
     fn style_mod_justify_content() {
         let mut style = Style::default();
         StyleMod::JustifyContent(Some(JustifyContent::SPACE_BETWEEN)).apply(&mut style);
-        assert_eq!(style.layout.justify_content, Some(JustifyContent::SPACE_BETWEEN));
+        assert_eq!(style.layout.justify_content, JustifyContent::SPACE_BETWEEN);
     }
 
     #[test]
@@ -603,11 +626,10 @@ mod tests {
     #[test]
     fn text_mod_link_color_and_code_family_are_noops() {
         let mut rt = RichText::plain("x");
-        let before_color = rt.default_color.clone();
         let before_family = rt.default_family.clone();
         TextMod::LinkBrush(Paint::solid(Color::WHITE)).apply(&mut rt);
         TextMod::CodeFamily("Fira Code".into()).apply(&mut rt);
-        assert!(matches!(rt.default_color, Paint::Solid(c) if c == Color::BLACK)); // plain defaults to black
+        assert!(matches!(rt.default_color, Paint::Solid(c) if c == Color::BLACK));
         assert_eq!(rt.default_family, before_family);
     }
 

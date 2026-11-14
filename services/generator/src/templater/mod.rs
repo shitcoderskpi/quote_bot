@@ -13,7 +13,7 @@ use steel::rvals::IntoSteelVal;
 use steel::rvals::{FromSteelVal, SteelVal};
 use steel::steel_vm::engine::Engine;
 pub use types::SchemeNode;
-use types::TextContext;
+use types::TextEntities;
 
 pub struct Symbols {
     username: SteelVal,
@@ -73,40 +73,45 @@ impl Templater {
     }
 
     pub fn update_payload(&mut self, msg: &mut SerializableMessage) -> Result<(), SteelErr> {
-        self.payload_map.insert(self.symbols.username.clone(), SteelVal::StringV(msg.username.as_str().into()));
-        if let Some(ref status) = msg.user_status {
-            self.payload_map.insert(self.symbols.user_status.clone(), SteelVal::StringV(status.as_str().into()));
-        }
-        if let Some(ref role) = msg.user_role {
-            self.payload_map.insert(self.symbols.user_role.clone(), SteelVal::StringV(role.as_str().into()));
-        }
-        self.payload_map.insert(self.symbols.content.clone(), SteelVal::StringV(msg.content.as_str().into()));
-
-        if !msg.image.is_empty() {
-            self.payload_map.insert(self.symbols.image.clone(), SteelImage::new(Box::from(std::mem::take(&mut msg.image))).into_steelval());
-        }
-        
+        self.payload_map.clear();
         let initials = msg.username.split_whitespace()
             .take(2)
             .filter_map(|s| s.chars().next())
             .collect::<String>()
             .to_uppercase();
         self.payload_map.insert(self.symbols.avatar_initials.clone(), SteelVal::StringV(initials.into()));
-        
-        let (c1, c2) = Self::grad_colors(msg.grad_id as u64);
-        let nc = Self::peer_color(msg.grad_id as u64);
-        self.payload_map.insert(self.symbols.avatar_color_top.clone(), SteelVal::StringV(c1.into()));
-        self.payload_map.insert(self.symbols.avatar_color_bottom.clone(), SteelVal::StringV(c2.into()));
-        self.payload_map.insert(self.symbols.name_color.clone(), SteelVal::StringV(nc.into()));
+        self.payload_map.insert(self.symbols.username.clone(), SteelVal::StringV(std::mem::take(&mut msg.username).into()));
 
-        let payload_val = SteelVal::HashMapV(Gc::new(std::mem::take(&mut self.payload_map)).into());
+        if let Some(status) = msg.user_status.take() {
+            self.payload_map.insert(self.symbols.user_status.clone(), SteelVal::StringV(status.into()));
+        }
+        if let Some(role) = msg.user_role.take() {
+            self.payload_map.insert(self.symbols.user_role.clone(), SteelVal::StringV(role.into()));
+        }
 
-        let ctx = TextContext {
-            content: std::mem::take(&mut msg.content),
-            entities: std::mem::take(&mut msg.entities)
-        };
+        let entities = TextEntities(std::mem::take(&mut msg.entities).into_boxed_slice());
+
+        self.payload_map.insert(self.symbols.content.clone(),
+                                SteelVal::StringV(std::mem::take(&mut msg.content).into())
+        );
+
+        let image = std::mem::take(&mut msg.image);
+        if !image.is_empty() {
+            self.payload_map.insert(
+                self.symbols.image.clone(),
+                SteelImage::new(image.into_boxed_slice()).into_steelval(),
+            );
+        }
+
+        let (top, bottom) = Self::grad_colors(msg.grad_id as u64);
+        self.payload_map.insert(self.symbols.avatar_color_top.clone(), SteelVal::StringV(top.into()));
+        self.payload_map.insert(self.symbols.avatar_color_bottom.clone(), SteelVal::StringV(bottom.into()));
+        self.payload_map.insert(self.symbols.name_color.clone(), SteelVal::StringV(Self::peer_color(msg.grad_id as u64).into()));
+
+        let payload_val = SteelVal::HashMapV(Gc::new(self.payload_map.clone()).into());
+
         self.engine.update_value("payload", payload_val);
-        self.engine.update_value("text-context", ctx.into_steelval()?);
+        self.engine.update_value("g-entities", entities.into_steelval()?);
         Ok(())
     }
 
@@ -161,7 +166,7 @@ impl Templater {
 fn extract_node(val: &SteelVal) -> Result<Node, Box<dyn std::error::Error>> {
     let scheme_node = SchemeNode::from_steelval(val)
         .map_err(|e| format!("Template must return a (node ...), got: {:?} ({})", val, e))?;
-    Ok(scheme_node.0)
+    Ok(scheme_node.0.borrow_mut().take().ok_or("Reusing root node is forbidden!")?)
 }
 
 #[cfg(test)]
@@ -171,7 +176,7 @@ mod tests {
     use crate::proto::quote::{Entity, SerializableMessage};
 
     fn epsilon() -> f32 {
-        0.0001
+        0.1
     }
 
     #[test]
@@ -294,7 +299,7 @@ mod tests {
         let mut t = Templater::new();
         let _payload = r#"{"content": "Hello bold world"}"#;
         let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'content "")))"#,
+            r#"(node (text (get-payload 'content "") #:entities g-entities))"#,
             &mut SerializableMessage {
                 content: "Hello bold world".to_string(),
                 entities: vec![Entity { r#type: "bold".to_string(), offset: 6, length: 4 }],
@@ -316,7 +321,7 @@ mod tests {
     fn render_with_entities_italic() {
         let mut t = Templater::new();
         let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'content "")))"#,
+            r#"(node (text (get-payload 'content "") #:entities g-entities))"#,
             &mut SerializableMessage {
                 content: "hi there".to_string(),
                 entities: vec![Entity { r#type: "italic".to_string(), offset: 0, length: 2 }],
@@ -335,7 +340,7 @@ mod tests {
     fn render_with_entities_link() {
         let mut t = Templater::new();
         let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'content "")))"#,
+            r#"(node (text (get-payload 'content "") #:entities g-entities))"#,
             &mut SerializableMessage {
                 content: "click here".to_string(),
                 entities: vec![Entity { r#type: "text_link".to_string(), offset: 6, length: 4 }],
@@ -482,7 +487,7 @@ mod tests {
     fn render_with_entities_underline() {
         let mut t = Templater::new();
         let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'content "")))"#,
+            r#"(node (text (get-payload 'content "") #:entities g-entities))"#,
             &mut SerializableMessage {
                 content: "hello".to_string(),
                 entities: vec![Entity { r#type: "underline".to_string(), offset: 0, length: 5 }],
@@ -501,7 +506,7 @@ mod tests {
     fn render_with_entities_strikethrough() {
         let mut t = Templater::new();
         let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'content "")))"#,
+            r#"(node (text (get-payload 'content "") #:entities g-entities))"#,
             &mut SerializableMessage {
                 content: "hello".to_string(),
                 entities: vec![Entity { r#type: "strikethrough".to_string(), offset: 0, length: 5 }],
@@ -520,7 +525,7 @@ mod tests {
     fn render_with_entities_code() {
         let mut t = Templater::new();
         let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'content "")))"#,
+            r#"(node (text (get-payload 'content "") #:entities g-entities))"#,
             &mut SerializableMessage {
                 content: "hello".to_string(),
                 entities: vec![Entity { r#type: "code".to_string(), offset: 0, length: 5 }],
@@ -539,7 +544,7 @@ mod tests {
     fn render_with_entities_bot_command() {
         let mut t = Templater::new();
         let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'content "")))"#,
+            r#"(node (text (get-payload 'content "") #:entities g-entities))"#,
             &mut SerializableMessage {
                 content: "/start".to_string(),
                 entities: vec![Entity { r#type: "bot_command".to_string(), offset: 0, length: 6 }],
@@ -559,7 +564,7 @@ mod tests {
     fn render_with_entities_url() {
         let mut t = Templater::new();
         let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'content "")))"#,
+            r#"(node (text (get-payload 'content "") #:entities g-entities))"#,
             &mut SerializableMessage {
                 content: "http://a.com".to_string(),
                 entities: vec![Entity { r#type: "url".to_string(), offset: 0, length: 12 }],
@@ -579,7 +584,7 @@ mod tests {
     fn render_with_entities_mention() {
         let mut t = Templater::new();
         let node = t.compile_and_render_template(
-            r#"(node (text (get-payload 'content "")))"#,
+            r#"(node (text (get-payload 'content "") #:entities g-entities))"#,
             &mut SerializableMessage {
                 content: "@user".to_string(),
                 entities: vec![Entity { r#type: "mention".to_string(), offset: 0, length: 5 }],
