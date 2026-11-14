@@ -437,21 +437,21 @@ mod tests {
 
     #[test]
     fn render_avatar_colors_all_grad_ids() {
-        let expected_tops = vec![
-            (0, "#FF845E"),
-            (1, "#FEBB5B"),
-            (2, "#B694F9"),
-            (3, "#9AD164"),
-            (4, "#5BCBE3"),
-            (5, "#5CAFFA"),
-            (6, "#FF8AAC"),
+        let expected_tops = [
+            (0, "#FF845E"), // Red
+            (1, "#FEBB5B"), // Orange
+            (2, "#B694F9"), // Violet
+            (3, "#9AD164"), // Green
+            (4, "#5BCBE3"), // Cyan
+            (5, "#5CAFFA"), // Blue
+            (6, "#FF8AAC"), // Pink
         ];
         for (grad_id, expected_top) in expected_tops {
             let mut t = Templater::new();
             let node = t.compile_and_render_template(
             r#"(node (text (get-payload 'avatar_color_top "")))"#,
             &mut SerializableMessage {
-                grad_id: grad_id as i32,
+                grad_id,
                 ..Default::default()
             },
         ).unwrap();
