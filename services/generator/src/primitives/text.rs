@@ -175,7 +175,7 @@ impl RichText {
             TextAlign::End => Alignment::End,
             TextAlign::Justify => Alignment::Justify,
         };
-        layout.align(alignment, parley::layout::AlignmentOptions::default());
+        layout.set_alignment(alignment, parley::layout::AlignmentOptions::default());
         layout
     }
 }

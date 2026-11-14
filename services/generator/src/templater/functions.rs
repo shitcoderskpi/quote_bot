@@ -15,15 +15,11 @@ use steel::rvals::{FromSteelVal, IntoSteelVal, SteelVal};
 use steel::steel_vm::engine::Engine;
 use steel::steel_vm::register_fn::RegisterFn;
 use taffy::prelude::*;
-use vello::peniko::ImageBrush;
+use vello::peniko::{Color, ImageBrush};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
-use crate::templater::image::SteelImage;
-use crate::templater::types::TextMod::Weight;
-use super::types::*;
-use vello::peniko::{Color, ImageBrush};
 
 pub fn register_all(engine: &mut Engine) {
     engine.register_value("g-entities", TextEntities::default().into_steelval().unwrap());
@@ -717,10 +713,10 @@ fn fn_make_image(data: SteelVal, args: SteelVal) -> Result<SchemeNode, SteelErr>
         .jpeg_set_out_colorspace(ColorSpace::RGBA);
 
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(image.as_slice()), options);
-    decoder.decode_headers().map_err(|e| format!("decoder headers error: {}", e))?;
+    decoder.decode_headers().map_err(|e| SteelErr::new(ErrorKind::Generic, format!("decoder headers error: {}", e)))?;
     let info = decoder.info().unwrap();
     let rgb = decoder.decode()
-        .map_err(|e| format!("image: failed to decode image: {}", e))?;
+        .map_err(|e| SteelErr::new(ErrorKind::Generic, format!("image: failed to decode image: {}", e)))?;
 
     let vello_image = vello::peniko::ImageData {
         data: vello::peniko::Blob::new(Arc::new(rgb)),
@@ -1685,7 +1681,7 @@ mod tests {
     fn make_image_valid() {
         let jpeg = solid_jpeg(1, 1, [255, 0, 0]);
 
-        let data = SteelImage::new(Box::new(jpeg)).into_steelval();
+        let data = SteelImage::new(jpeg.into_boxed_slice()).into_steelval();
         let args = make_steel_list(vec![]);
         let result = fn_make_image(data, args).unwrap();
         let node = result.0.take().unwrap();
@@ -1696,8 +1692,8 @@ mod tests {
     fn make_image_with_clip() {
         let jpeg = solid_jpeg(2, 2, [0, 0, 255]);
 
-        let clip = SchemeShapeKind::with_size(ShapeKind::Circle, 50.0, 50.0);
-        let data = SteelImage::new(Box::new(jpeg)).into_steelval();
+        let clip = SteelShapeKind::with_size(ShapeKind::Circle, 50.0, 50.0);
+        let data = SteelImage::new(jpeg.into_boxed_slice()).into_steelval();
         let args = make_steel_list(vec![clip.into_steelval().unwrap()]);
         let result = fn_make_image(data, args).unwrap();
         let node = result.0.take().unwrap();

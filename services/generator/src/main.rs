@@ -28,8 +28,7 @@ async fn process_job(
     renderer: &mut primitives::Renderer,
     render_ctx: &mut renderer::RenderContext,
     buf: &mut BytesMut,
-    pb_buf: &mut Vec<u8>,
-    webp_buf: &mut Vec<u8>,
+    pb_buf: &mut Vec<u8>
 ) -> Result<(), Box<dyn std::error::Error>> {
     use prost::Message;
     let mut input_msg = proto::quote::SerializableMessage::decode(raw)?;
@@ -157,13 +156,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut queue = nats_queue::NatsQueue::connect(&cfg.nats_url).await?;
     let mut decmpd: Vec<u8> = Vec::new();
     let mut pb_buf: Vec<u8> = Vec::new();
-    let mut webp_buf: Vec<u8> = Vec::new();
     let mut cmpd = BytesMut::with_capacity(64 * 1024);
 
     loop {
         cmpd.clear();
         decmpd.clear();
-        webp_buf.clear();
 
         let payload = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -196,8 +193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                           &mut renderer,
                           &mut render_ctx,
                           &mut cmpd,
-                          &mut pb_buf,
-                          &mut webp_buf,
+                          &mut pb_buf
         ).await {
             Ok(()) => {
                 let out: Bytes = cmpd.split().freeze();
@@ -210,5 +206,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(e) => error!("Job failed: {}", e),
         }
     }
+
     Ok(())
 }
