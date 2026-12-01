@@ -1,5 +1,7 @@
-use crate::pipeline::metrics::record_stage;
+use crate::pipeline::batching::{recv_batch, BatchControl, Stage};
+use crate::pipeline::metrics::{record_batch, record_stage};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Instant;
 use prost::bytes::BytesMut;
 use smallvec::SmallVec;
@@ -72,14 +74,21 @@ pub struct RenderContext {
 impl RenderContext {
     /// One worker per adapter.
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_configured(0, None, None, None, None)
+        Self::new_configured(0, None, None, None, None, Arc::new(BatchControl::default()))
     }
 
     /// One worker per adapter, with pixel-buffer recycling.
     pub fn new_with_pixel_recycle(
         recycle_rx: Receiver<BytesMut>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_configured(0, None, None, Some(recycle_rx), None)
+        Self::new_configured(
+            0,
+            None,
+            None,
+            Some(recycle_rx),
+            None,
+            Arc::new(BatchControl::default()),
+        )
     }
 
     /// Submits a task on the internal channel. Fails when external stage
@@ -104,6 +113,7 @@ impl RenderContext {
         out_tx: Option<Sender<RenderedJob>>,
         pixel_recycle: Option<Receiver<BytesMut>>,
         scene_recycle: Option<Sender<Scene>>,
+        batches: Arc<BatchControl>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let (tx, rx) = unbounded::<SceneTask>();
         let (out_tx_internal, out_rx) = unbounded::<RenderedJob>();
@@ -122,9 +132,10 @@ impl RenderContext {
             let out = out.clone();
             let pixel_recycle = pixel_recycle.clone();
             let scene_recycle = scene_recycle.clone();
+            let batches = batches.clone();
             std::thread::Builder::new()
                 .name(format!("gpu-worker-{i}"))
-                .spawn(move || Self::worker(ctx, rx, out, pixel_recycle, scene_recycle))?;
+                .spawn(move || Self::worker(ctx, rx, out, pixel_recycle, scene_recycle, batches))?;
         }
 
         Ok(Self { tx, out_rx })
@@ -136,30 +147,34 @@ impl RenderContext {
         out: Sender<RenderedJob>,
         pixel_recycle: Option<Receiver<BytesMut>>,
         scene_recycle: Option<Sender<Scene>>,
+        batches: Arc<BatchControl>,
     ) {
         let mut pixel_pool: SmallVec<[BytesMut; PIXEL_POOL_MAX]> = SmallVec::new();
-        while let Ok(SceneTask { scene, width, height, message_id, chat_id, job_start }) = rx.recv() {
-            if let Some(recycle) = &pixel_recycle {
-                while let Ok(buf) = recycle.try_recv() {
-                    pixel_pool.push(buf);
+        while let Some(batch) = recv_batch(&rx, batches.factor(Stage::Gpu)) {
+            record_batch(Stage::Gpu.name(), batch.len());
+            for SceneTask { scene, width, height, message_id, chat_id, job_start } in batch {
+                if let Some(recycle) = &pixel_recycle {
+                    while let Ok(buf) = recycle.try_recv() {
+                        pixel_pool.push(buf);
+                    }
+                    pixel_pool.truncate(PIXEL_POOL_MAX);
                 }
-                pixel_pool.truncate(PIXEL_POOL_MAX);
-            }
-            let pixels = take_buffer(&mut pixel_pool, (width * 4) as usize * height as usize);
+                let pixels = take_buffer(&mut pixel_pool, (width * 4) as usize * height as usize);
 
-            let t = Instant::now();
-            let frame = ctx.render_one(&scene, width, height, pixels);
-            record_stage("gen_gpu", t);
+                let t = Instant::now();
+                let frame = ctx.render_one(&scene, width, height, pixels);
+                record_stage("gen_gpu", t);
 
-            let sent = out.send(RenderedJob { width, height, frame, message_id, chat_id, job_start });
+                let sent = out.send(RenderedJob { width, height, frame, message_id, chat_id, job_start });
 
-            // Recycled regardless of render outcome; dropped when the pool is full.
-            if let Some(scenes) = &scene_recycle {
-                let _ = scenes.try_send(scene);
-            }
+                // Recycled regardless of render outcome; dropped when the pool is full.
+                if let Some(scenes) = &scene_recycle {
+                    let _ = scenes.try_send(scene);
+                }
 
-            if sent.is_err() {
-                break;
+                if sent.is_err() {
+                    return;
+                }
             }
         }
     }
@@ -409,8 +424,15 @@ mod tests {
     #[test]
     fn scene_recycle_returns_consumed_scenes() {
         let (stx, srx) = unbounded::<Scene>();
-        let ctx = RenderContext::new_configured(0, None, None, None, Some(stx))
-            .expect("No GPU available");
+        let ctx = RenderContext::new_configured(
+            0,
+            None,
+            None,
+            None,
+            Some(stx),
+            Arc::new(BatchControl::default()),
+        )
+        .expect("No GPU available");
         let _ = render(&ctx, Scene::new(), 8, 8).unwrap();
         assert!(srx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
     }

@@ -1,4 +1,5 @@
 use std::env;
+use crate::pipeline::batching;
 use crate::small_string::SmallString;
 
 #[derive(Debug)]
@@ -13,6 +14,8 @@ pub struct Config {
     pub gpu_workers: usize,
     pub encode_workers: usize,
     pub publish_conns: usize,
+    pub batch_max: usize,
+    pub batch_initial: usize,
     pub calibration_file: SmallString,
 }
 
@@ -51,6 +54,8 @@ impl Config {
             .unwrap_or(0);
         let encode_workers = parse_usize("ENCODE_WORKERS", 3);
         let publish_conns = parse_usize("PUBLISH_CONNS", 2);
+        let batch_max = parse_usize("BATCH_MAX", batching::DEFAULT_MAX_BATCH_FACTOR);
+        let batch_initial = parse_usize("BATCH_INITIAL", 1).min(batch_max);
         let calibration_file = env::var("CALIBRATION_FILE").unwrap_or_default();
 
         Ok(Self {
@@ -64,6 +69,8 @@ impl Config {
             gpu_workers,
             encode_workers,
             publish_conns,
+            batch_max,
+            batch_initial,
             calibration_file: calibration_file.into(),
         })
     }

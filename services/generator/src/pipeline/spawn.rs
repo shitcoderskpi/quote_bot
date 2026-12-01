@@ -6,6 +6,7 @@ use crossbeam_channel::{Receiver, Sender};
 use prost::bytes::BytesMut;
 use tracing::error;
 use crate::{config, nats_queue, pipeline};
+use crate::pipeline::batching::{recv_batch, BatchControl, Stage};
 use crate::pipeline::{EncodeStage, QueuedJob, SceneStage};
 use crate::renderer::{RenderedJob, SceneTask};
 
@@ -15,16 +16,18 @@ pub fn spawn_scene_workers(
     job_rx: &Receiver<QueuedJob>,
     scene_tx: &Sender<SceneTask>,
     scene_recycle_rx: &Receiver<vello::Scene>,
+    batches: &Arc<BatchControl>,
 ) -> std::io::Result<()> {
     for i in 0..count {
         let cfg = cfg.clone();
         let job_rx = job_rx.clone();
         let scene_tx = scene_tx.clone();
         let scene_recycle_rx = scene_recycle_rx.clone();
+        let batches = batches.clone();
         std::thread::Builder::new()
             .name(format!("scene-{i}"))
             .spawn(move || match SceneStage::new(cfg, Some(scene_recycle_rx)) {
-                Ok(stage) => stage.run(job_rx, scene_tx),
+                Ok(stage) => stage.run(job_rx, scene_tx, batches),
                 Err(e) => {
                     error!("Failed to build scene worker: {}", e);
                     std::process::exit(1);
@@ -39,14 +42,16 @@ pub fn spawn_encode_workers(
     render_rx: &Receiver<RenderedJob>,
     publish_tx: &Sender<pipeline::EncodedJob>,
     recycle_tx: &Sender<BytesMut>,
+    batches: &Arc<BatchControl>,
 ) -> std::io::Result<()> {
     for i in 0..count {
         let render_rx = render_rx.clone();
         let publish_tx = publish_tx.clone();
         let recycle_tx = recycle_tx.clone();
+        let batches = batches.clone();
         std::thread::Builder::new()
             .name(format!("encode-{i}"))
-            .spawn(move || EncodeStage::new().run(render_rx, publish_tx, recycle_tx))?;
+            .spawn(move || EncodeStage::new().run(render_rx, publish_tx, recycle_tx, batches))?;
     }
     Ok(())
 }
@@ -56,6 +61,7 @@ pub fn spawn_publishers(
     cfg: &Arc<config::Config>,
     publish_rx: &Receiver<pipeline::EncodedJob>,
     jobs_published: &Arc<AtomicU64>,
+    batches: &Arc<BatchControl>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let handle = runtime.handle().clone();
     (0..cfg.publish_conns)
@@ -64,6 +70,7 @@ pub fn spawn_publishers(
             let cfg = cfg.clone();
             let handle = handle.clone();
             let jobs_published = jobs_published.clone();
+            let batches = batches.clone();
             std::thread::Builder::new()
                 .name(format!("publish-{i}"))
                 .spawn(move || {
@@ -74,19 +81,27 @@ pub fn spawn_publishers(
                             std::process::exit(1);
                         }
                     };
-                    while let Ok(encoded) = publish_rx.recv() {
+                    while let Some(batch) = recv_batch(&publish_rx, batches.factor(Stage::Publish)) {
+                        pipeline::metrics::record_batch(Stage::Publish.name(), batch.len());
+                        let payloads: Vec<_> = batch.iter().map(|encoded| encoded.payload.clone()).collect();
                         let t = Instant::now();
-                        let res = handle.block_on(queue.enqueue(cfg.results_queue.as_str(), encoded.payload));
-                        pipeline::metrics::record_stage("gen_enqueue", t);
-                        match res {
-                            Ok(()) => {
-                                pipeline::metrics::record_stage("gen_job_total", encoded.job_start);
-                                metrics::counter!("generator_jobs_total").increment(1);
-                                jobs_published.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(e) => {
-                                metrics::counter!("generator_failures_total").increment(1);
-                                error!("Failed to enqueue result: {}", e);
+                        let results = handle.block_on(queue.enqueue_batch(cfg.results_queue.as_str(), &payloads));
+                        // Publish latency is observed per batch; charge an
+                        // equal share to every job so completion counts and
+                        // the batching controller stay in job units.
+                        let per_job = t.elapsed() / payloads.len().max(1) as u32;
+                        for (encoded, res) in batch.into_iter().zip(results) {
+                            pipeline::metrics::record_stage_elapsed("gen_enqueue", per_job);
+                            match res {
+                                Ok(()) => {
+                                    pipeline::metrics::record_stage("gen_job_total", encoded.job_start);
+                                    metrics::counter!("generator_jobs_total").increment(1);
+                                    jobs_published.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    metrics::counter!("generator_failures_total").increment(1);
+                                    error!("Failed to enqueue result: {}", e);
+                                }
                             }
                         }
                     }
@@ -112,14 +127,16 @@ pub fn spawn_dequeue(
             }
         };
         while !shutdown.load(Ordering::Relaxed) {
-            match queue.dequeue(cfg.queue_name.as_str()).await {
-                Ok(Some(payload)) => {
+            match queue.dequeue_batch(cfg.queue_name.as_str(), cfg.batch_max).await {
+                Ok(payloads) if !payloads.is_empty() => {
                     let job_start = Instant::now();
-                    if job_tx.send(QueuedJob { payload, job_start }).is_err() {
-                        break;
+                    for payload in payloads {
+                        if job_tx.send(QueuedJob { payload, job_start }).is_err() {
+                            return;
+                        }
                     }
                 }
-                Ok(None) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
                 Err(e) => error!("Error getting job: {}", e),
             }
         }

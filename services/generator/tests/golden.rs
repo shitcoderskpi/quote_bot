@@ -113,7 +113,7 @@ fn golden_path(name: &str) -> std::path::PathBuf {
         .join(format!("{name}.bin"))
 }
 
-/// Runs the same stages as `PrepareStage::process_one`, minus metrics and
+/// Runs the same stages as `SceneStage::process_one`, minus metrics and
 /// worker plumbing. Fully synchronous: no runtime needed.
 fn render_to_pixels(req_bytes: &[u8]) -> Result<(u32, u32, BytesMut), Box<dyn std::error::Error>> {
     let req = QuoteRequest::decode(req_bytes)?;

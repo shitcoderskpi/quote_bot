@@ -6,6 +6,7 @@
 //! The stage types are re-exported so callers write
 //! `generator::pipeline::QueuedJob` instead of
 //! `generator::pipeline::pipeline::QueuedJob`.
+pub mod batching;
 pub mod calibration;
 pub mod metrics;
 pub mod pipeline;

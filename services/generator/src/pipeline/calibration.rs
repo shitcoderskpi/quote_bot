@@ -18,6 +18,7 @@ use tracing::{error, info, warn};
 use vello::wgpu::{self, Backends};
 
 use crate::config::Config;
+use super::batching::BatchControl;
 use super::metrics::{all_stage_stats, stage_name, window_means};
 use crate::pipeline::{EncodeStage, EncodedJob, QueuedJob, SceneStage};
 use crate::renderer::{RenderContext, RenderedJob, SceneTask};
@@ -576,6 +577,9 @@ fn measure_pipeline(
     let (publish_tx, publish_rx) = crossbeam_channel::unbounded::<EncodedJob>();
     let (pixel_recycle_tx, pixel_recycle_rx) = crossbeam_channel::unbounded::<BytesMut>();
     let (scene_recycle_tx, scene_recycle_rx) = crossbeam_channel::bounded::<vello::Scene>(16);
+    // Worker-count calibration must be reproducible, so batching stays
+    // pinned at its initial factor while probes run.
+    let batches = Arc::new(BatchControl::new(cfg.batch_max, cfg.batch_initial));
 
     let render_ctx = RenderContext::new_configured(
         workers.gpu,
@@ -583,6 +587,7 @@ fn measure_pipeline(
         Some(render_tx),
         Some(pixel_recycle_rx),
         Some(scene_recycle_tx),
+        batches.clone(),
     )
         .map_err(|e| format!("GPU init: {e}"))?;
 
@@ -594,11 +599,12 @@ fn measure_pipeline(
         let job_rx = job_rx.clone();
         let scene_tx = scene_tx.clone();
         let scene_recycle_rx = scene_recycle_rx.clone();
+        let batches = batches.clone();
         handles.push(
             std::thread::Builder::new()
                 .name(format!("cal-scene-{i}"))
                 .spawn(move || match SceneStage::new(cfg, Some(scene_recycle_rx)) {
-                    Ok(stage) => stage.run(job_rx, scene_tx),
+                    Ok(stage) => stage.run(job_rx, scene_tx, batches),
                     Err(e) => error!("calibration scene worker failed: {}", e),
                 })
                 .map_err(|e| e.to_string())?,
@@ -611,10 +617,11 @@ fn measure_pipeline(
         let render_rx = render_rx.clone();
         let publish_tx = publish_tx.clone();
         let recycle_tx = pixel_recycle_tx.clone();
+        let batches = batches.clone();
         handles.push(
             std::thread::Builder::new()
                 .name(format!("cal-encode-{i}"))
-                .spawn(move || EncodeStage::new().run(render_rx, publish_tx, recycle_tx))
+                .spawn(move || EncodeStage::new().run(render_rx, publish_tx, recycle_tx, batches))
                 .map_err(|e| e.to_string())?,
         );
     }

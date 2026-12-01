@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::info;
 
 /// Stage latency histograms in pipeline order, recorded in seconds.
@@ -27,6 +27,7 @@ const STAGES: &[(&str, &str)] = &[
 
 /// Cached handles avoid the registry lookup `histogram!(name)` does per call.
 static STAGE_HISTOGRAMS: OnceLock<HashMap<&'static str, ::metrics::Histogram>> = OnceLock::new();
+static BATCH_HISTOGRAMS: OnceLock<HashMap<&'static str, ::metrics::Histogram>> = OnceLock::new();
 
 struct StageStats {
     /// (sum_ns, count) per stage, indexed like `STAGES`.
@@ -43,8 +44,21 @@ fn stage_stats() -> &'static StageStats {
     })
 }
 
+/// Records the number of events a stage pulled in one batch.
+pub fn record_batch(stage: &'static str, len: usize) {
+    if let Some(histogram) = BATCH_HISTOGRAMS.get().and_then(|m| m.get(stage)) {
+        histogram.record(len as f64);
+    }
+}
+
 pub fn record_stage(stage: &'static str, start: Instant) {
-    let elapsed_ns = start.elapsed().as_nanos() as u64;
+    record_stage_elapsed(stage, start.elapsed());
+}
+
+/// Records a stage duration measured in bulk. The publisher uses this to
+/// charge one batch publish to each job it covered.
+pub fn record_stage_elapsed(stage: &'static str, elapsed: Duration) {
+    let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
     let stats = stage_stats();
     if let Some(&slot) = stats.slots.get(stage) {
         let (sum, count) = &stats.totals[slot];
@@ -98,6 +112,18 @@ pub fn init(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     metrics::describe_counter!("generator_jobs_total", "Jobs processed successfully");
     metrics::describe_counter!("generator_failures_total", "Jobs that failed processing");
+    metrics::describe_gauge!(
+        "generator_batch_factor",
+        "Current SEDA batching factor for a stage"
+    );
+    metrics::describe_gauge!(
+        "generator_ingress_queue_depth",
+        "Jobs waiting in the ingress queue"
+    );
+    metrics::describe_histogram!(
+        "generator_stage_batch_size",
+        "Events pulled in one batch by a stage"
+    );
 
     if addr.is_empty() {
         info!("METRICS_ADDR empty, metrics endpoint disabled");
@@ -110,6 +136,12 @@ pub fn init(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     metrics_exporter_prometheus::PrometheusBuilder::new()
         .with_http_listener(sock)
+        // Latency stages render as summaries (seconds are not bucketable with
+        // the default ranges), but batch sizes need their own buckets.
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full("generator_stage_batch_size".to_owned()),
+            &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0],
+        )?
         .install()?;
     info!("Prometheus metrics served on http://{}", sock);
 
@@ -117,6 +149,17 @@ pub fn init(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         STAGES
             .iter()
             .map(|(name, _)| (*name, ::metrics::histogram!(*name)))
+            .collect(),
+    );
+    let _ = BATCH_HISTOGRAMS.set(
+        ["scene", "gpu", "encode", "publish"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    ::metrics::histogram!("generator_stage_batch_size", "stage" => name),
+                )
+            })
             .collect(),
     );
     Ok(())

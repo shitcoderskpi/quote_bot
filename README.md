@@ -95,19 +95,23 @@ All generator variables are optional; defaults in parentheses.
 | `GPU_WORKERS`      | Static GPU worker default (`0` = one per adapter); calibration overrides it when enabled.       |
 | `ENCODE_WORKERS`   | Static encode worker default (`3`); calibration overrides it when enabled.                      |
 | `PUBLISH_CONNS`    | Publisher threads / NATS connections (`2`). Independent of worker calibration.                  |
+| `BATCH_MAX`        | Maximum events a stage may pull per batch (`64`).                                               |
+| `BATCH_INITIAL`    | Starting batching factor (`1`); the controller adapts it from throughput and latency.           |
 | `CALIBRATION_FILE` | Path of the calibration cache. Unset = calibration disabled and the static defaults above win.  |
 
 ### Worker-count calibration
 
 Without `CALIBRATION_FILE` the service uses the static defaults above. With it set, the first
 startup measures the real pipeline on a synthetic job mix (~45 s budget), sweeps worker counts with
-coordinate descent and caches the winner keyed by a hardware fingerprint — later startups load it
+coordinate descent and caches the winner keyed by a hardware fingerprint - later startups load it
 instantly. `SCENE_WORKERS`/`GPU_WORKERS`/`ENCODE_WORKERS` only provide the static defaults used
 when calibration is off, unavailable or fails; a calibration result always wins. A drift monitor
 invalidates the cache if live throughput stops matching the calibrated expectation.
 
-On the reference box (Ryzen 5 PRO 7540U, Radeon 740M iGPU, 150 DPI) calibrated settings serve
-~425 msg/s vs ~360 with static defaults; WebP encoding dominates the stage costs.
+Each stage pulls a SEDA batch from its incoming queue. A rate-driven batching controller samples
+per-stage output, probes the factor up and down around the throughput knee, and adapts a separate
+factor for the scene, GPU, encode and publish stages. Factors are pinned during calibration probes, exposed as
+`generator_batch_factor`, and reset to `BATCH_MAX` when load suddenly drops.
 
 ### Template
 
@@ -127,8 +131,6 @@ The full DSL reference is documented in [services/generator/DSL.md](services/gen
 
 | Document                                        | Contents                                                        |
 |-------------------------------------------------|-----------------------------------------------------------------|
-| [services/generator/ARCHITECTURE.md](services/generator/ARCHITECTURE.md) | Pipeline internals, calibration and drift monitor, metrics, testing. |
-| [services/generator/USERGUIDE.md](services/generator/USERGUIDE.md)       | Operating manual: configuration, calibration, logs, troubleshooting. |
 | [services/generator/DSL.md](services/generator/DSL.md)                   | Template DSL reference.                                          |
 | [services/generator/COVERAGE.md](services/generator/COVERAGE.md)         | Test coverage tooling.                                           |
 
@@ -144,9 +146,7 @@ UPDATE_SNAPSHOT=1 cargo test --test golden  # regenerate golden pixels after an 
 
 The golden test pins the exact pixels of the full render path for a kitchen-sink request
 (all text entities, spoiler, message grouping, non-integer DPI). GPU antialiasing is not
-bit-deterministic, so pixels compare with a small per-byte tolerance; see
-[services/generator/ARCHITECTURE.md](services/generator/ARCHITECTURE.md#testing-and-verification)
-for the details and when to regenerate.
+bit-deterministic, so pixels compare with a small per-byte tolerance;
 
 ### Benchmarks
 
@@ -158,5 +158,4 @@ cargo bench        # criterion: decode/template, layout, WebP+zstd, GPU roundtri
 
 `tests/test_generator.py` exercises the running service over NATS — 16 render cases, image
 validation, a `--load N` throughput gate and flamegraph profiling. It needs a local
-`nats-server -js` and a running generator (see the file header and
-[services/generator/USERGUIDE.md](services/generator/USERGUIDE.md#development-checklist)).
+`nats-server -js` and a running generator.

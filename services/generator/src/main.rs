@@ -1,5 +1,6 @@
 use crossbeam_channel::{bounded, unbounded};
 use prost::bytes::BytesMut;
+use quote_generator::pipeline::batching::{self, BatchControl};
 use quote_generator::pipeline::calibration;
 use quote_generator::pipeline::{self, QueuedJob};
 use quote_generator::renderer::{RenderedJob, SceneTask};
@@ -14,7 +15,10 @@ use quote_generator::pipeline::spawn::{spawn_dequeue, spawn_encode_workers, spaw
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("generator=info".parse()?))
+        .with_env_filter(
+            EnvFilter::from_default_env()
+                .add_directive("quote_generator=info".parse()?),
+        )
         .init();
 
     // Registered before anything else is spawned so an early signal is never
@@ -38,11 +42,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let resolution = calibration::resolve(&cfg);
     let workers = resolution.workers;
     info!(
+        "Calibration complete (source: {:?}); starting pipeline",
+        resolution.source
+    );
+    info!(
         "Stage layout: scene workers: {}, GPU workers: {}, encode workers: {}, publishers: {}",
         workers.scene, workers.gpu, workers.encode, cfg.publish_conns
     );
 
     pipeline::metrics::init(cfg.metrics_addr.as_str())?;
+    let batches = Arc::new(BatchControl::new(cfg.batch_max, cfg.batch_initial));
 
     // Scene->GPU and GPU->encode are bounded so finished scenes and multi-MB
     // pixel buffers cannot pile up. The other queues carry small payloads.
@@ -60,14 +69,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(render_tx),
         Some(recycle_rx),
         Some(scene_recycle_tx),
+        batches.clone(),
     ).expect("Failed to initialize GPU render context");
 
-    spawn_scene_workers(workers.scene, &cfg, &job_rx, &scene_tx, &scene_recycle_rx)?;
+    spawn_scene_workers(workers.scene, &cfg, &job_rx, &scene_tx, &scene_recycle_rx, &batches)?;
     drop(job_rx);
     drop(scene_tx);
     drop(scene_recycle_rx);
 
-    spawn_encode_workers(workers.encode, &render_rx, &publish_tx, &recycle_tx)?;
+    spawn_encode_workers(workers.encode, &render_rx, &publish_tx, &recycle_tx, &batches)?;
     drop(render_rx);
     drop(publish_tx);
     drop(recycle_tx);
@@ -75,10 +85,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Connecting to NATS at {}", cfg.nats_url);
 
     let jobs_published = Arc::new(AtomicU64::new(0));
-    let publishers = spawn_publishers(&runtime, &cfg, &publish_rx, &jobs_published)?;
+    let publishers = spawn_publishers(&runtime, &cfg, &publish_rx, &jobs_published, &batches)?;
     drop(publish_rx);
 
     let dequeue = spawn_dequeue(&runtime, &cfg, &shutdown, job_tx.clone());
+
+    // The controller keeps a `job_tx` clone for queue-depth sampling, so it
+    // must be stopped and joined before shutdown drains the pipeline.
+    let batch_stop = Arc::new(AtomicBool::new(false));
+    let job_tx_batch = job_tx.clone();
+    let batch_controller = batching::spawn_batch_controller(
+        batches.clone(),
+        batching::BatchHandles {
+            jobs: jobs_published.clone(),
+            job_len: Box::new(move || job_tx_batch.len()),
+            stop: batch_stop.clone(),
+        },
+    );
 
     // The monitor holds a `job_tx` clone, so it must be stopped before the
     // drain or the stage teardown cascade never completes.
@@ -102,6 +125,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     shutdown.store(true, Ordering::Relaxed);
     monitor_stop.store(true, Ordering::Relaxed);
+    batch_stop.store(true, Ordering::Relaxed);
+    let _ = batch_controller.join();
 
     let _ = runtime.block_on(dequeue);
     for publisher in publishers {

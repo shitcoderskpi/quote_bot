@@ -34,6 +34,17 @@ impl NatsQueue {
     }
 
     pub async fn dequeue(&mut self, queue: &str) -> Result<Option<Bytes>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.dequeue_batch(queue, 1).await?.into_iter().next())
+    }
+
+    /// Fetches up to `max` currently available messages. `fetch()` uses
+    /// no-wait semantics, so this returns a partial batch instead of waiting
+    /// for the queue to fill.
+    pub async fn dequeue_batch(
+        &mut self,
+        queue: &str,
+        max: usize,
+    ) -> Result<Vec<Bytes>, Box<dyn std::error::Error + Send + Sync>> {
         if !self.consumers.contains_key(queue) {
             let stream = self.ensure_stream(queue).await?;
             let name = format!("generator-consumer-{}", queue);
@@ -51,29 +62,75 @@ impl NatsQueue {
         }
         let consumer = &self.consumers[queue];
 
-        let mut messages = consumer.fetch().max_messages(1).messages().await?;
-
-        if let Some(msg_res) = messages.next().await {
+        let max = max.max(1);
+        let mut messages = consumer.fetch().max_messages(max).messages().await?;
+        let mut payloads = Vec::with_capacity(max);
+        while let Some(msg_res) = messages.next().await {
             let msg = msg_res?;
             msg.ack().await?;
-            Ok(Some(msg.payload.clone()))
-        } else {
-            Ok(None)
+            payloads.push(msg.payload.clone());
         }
+        Ok(payloads)
     }
 
     pub async fn enqueue(&mut self, queue: &str, payload: Bytes) -> Result<(), Box<dyn std::error::Error>> {
-        let subject = match self.subjects.get(queue) {
-            Some(s) => s.clone(),
-            None => {
-                self.ensure_stream(queue).await?;
-                let s = Subject::from(queue);
-                self.subjects.insert(queue.to_owned(), s.clone());
-                s
+        let subject = self.publish_subject(queue).await?;
+        self.js.publish(subject, payload).await?;
+        Ok(())
+    }
+
+    /// Publishes a batch over one resolved subject, issuing every publish
+    /// before awaiting the acknowledgements. Results stay aligned with input.
+    pub async fn enqueue_batch(
+        &mut self,
+        queue: &str,
+        payloads: &[Bytes],
+    ) -> Vec<Result<(), Box<dyn std::error::Error>>> {
+        let subject = match self.publish_subject(queue).await {
+            Ok(subject) => subject,
+            Err(e) => {
+                let err = e.to_string();
+                return payloads
+                    .iter()
+                    .map(|_| Err(Box::new(std::io::Error::other(err.clone())) as Box<dyn std::error::Error>))
+                    .collect();
             }
         };
 
-        self.js.publish(subject, payload).await?;
-        Ok(())
+        let mut results: Vec<Option<Result<(), Box<dyn std::error::Error>>>> =
+            (0..payloads.len()).map(|_| None).collect();
+        let mut pending = Vec::with_capacity(payloads.len());
+
+        for (i, payload) in payloads.iter().enumerate() {
+            match self.js.publish(subject.clone(), payload.clone()).await {
+                Ok(ack) => pending.push((i, ack)),
+                Err(e) => results[i] = Some(Err(Box::new(e))),
+            }
+        }
+        for (i, ack) in pending {
+            results[i] = Some(match ack.await {
+                Ok(_) => Ok(()),
+                Err(e) => Err(Box::new(e)),
+            });
+        }
+
+        results
+            .into_iter()
+            .map(|result| {
+                result.unwrap_or_else(|| Err(std::io::Error::other("publish did not complete").into()))
+            })
+            .collect()
+    }
+
+    async fn publish_subject(&mut self, queue: &str) -> Result<Subject, CreateStreamError> {
+        match self.subjects.get(queue) {
+            Some(subject) => Ok(subject.clone()),
+            None => {
+                self.ensure_stream(queue).await?;
+                let subject = Subject::from(queue);
+                self.subjects.insert(queue.to_owned(), subject.clone());
+                Ok(subject)
+            }
+        }
     }
 }

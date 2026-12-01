@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 parley = "0.13.0"
-async-nats = "0.52.0"
+async-nats = "0.53.0"
 futures-util = "0.3.34"
 tokio = { version = "1.54.1", features = ["rt", "net", "time"] }
 vello = { version = "0.12.0", features = ["wgpu"] }
@@ -14,7 +14,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 thiserror = "2.0.21"
 steel-core = "0.8.3"
-taffy = "0.15.1"
+taffy = "0.16.1"
 crossbeam-channel = "0.5.17"
 pollster = "1.0.1"
 signal-hook = "0.4.6"
@@ -23,8 +23,8 @@ prost = "0.14.6"
 webpx = "0.4.1"
 zune-jpeg = "0.5.15"
 smallvec = "1.16.3"
-metrics = "0.24.6"
-metrics-exporter-prometheus = "0.18.3"
+metrics = "0.25.0"
+metrics-exporter-prometheus = "0.19.0"
 
 [profile.dev]
 debug = "full"
@@ -44,8 +44,9 @@ name = "hotpath"
 harness = false
 
 [profile.release]
-strip = true
-lto = true
+debug = "full"
+strip = false
+lto = false
 codegen-units = 16
 
 [build-dependencies]

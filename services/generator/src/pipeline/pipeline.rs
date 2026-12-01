@@ -1,5 +1,6 @@
 use crate::config::Config;
-use super::metrics::record_stage;
+use super::batching::{recv_batch, BatchControl, Stage};
+use super::metrics::{record_batch, record_stage};
 use crate::primitives::{Renderer, Viewport};
 use crate::renderer::{RenderedJob, SceneTask};
 use crate::templater::Templater;
@@ -97,18 +98,26 @@ impl SceneStage {
         })
     }
 
-    pub fn run(mut self, job_rx: Receiver<QueuedJob>, scene_tx: Sender<SceneTask>) {
-        while let Ok(job) = job_rx.recv() {
-            match self.process_one(job) {
-                Ok(task) => {
-                    if scene_tx.send(task).is_err() {
-                        error!("GPU stage is gone, stopping scene worker");
-                        return;
+    pub fn run(
+        mut self,
+        job_rx: Receiver<QueuedJob>,
+        scene_tx: Sender<SceneTask>,
+        batches: Arc<BatchControl>,
+    ) {
+        while let Some(batch) = recv_batch(&job_rx, batches.factor(Stage::Scene)) {
+            record_batch(Stage::Scene.name(), batch.len());
+            for job in batch {
+                match self.process_one(job) {
+                    Ok(task) => {
+                        if scene_tx.send(task).is_err() {
+                            error!("GPU stage is gone, stopping scene worker");
+                            return;
+                        }
                     }
-                }
-                Err(e) => {
-                    metrics::counter!("generator_failures_total").increment(1);
-                    error!("Job failed: {}", e);
+                    Err(e) => {
+                        metrics::counter!("generator_failures_total").increment(1);
+                        error!("Job failed: {}", e);
+                    }
                 }
             }
         }
@@ -185,30 +194,34 @@ impl EncodeStage {
         render_rx: Receiver<RenderedJob>,
         publish_tx: Sender<EncodedJob>,
         recycle_tx: Sender<BytesMut>,
+        batches: Arc<BatchControl>,
     ) {
-        while let Ok(job) = render_rx.recv() {
-            let RenderedJob { width: w, height: h, frame, message_id, chat_id, job_start } = job;
-            let pixels = match frame {
-                Ok(pixels) => pixels,
-                Err(e) => {
-                    metrics::counter!("generator_failures_total").increment(1);
-                    error!("GPU render failed: {}", e);
-                    continue;
-                }
-            };
-            match encode_and_compress(w, h, &pixels, message_id, chat_id, &mut self.pb_buf, &mut self.scratch) {
-                Ok(payload) => {
-                    if let Err(e) = publish_tx.send(EncodedJob { payload, job_start }) {
-                        error!("Publish channel closed, stopping encode worker: {}", e);
-                        return;
+        while let Some(batch) = recv_batch(&render_rx, batches.factor(Stage::Encode)) {
+            record_batch(Stage::Encode.name(), batch.len());
+            for job in batch {
+                let RenderedJob { width: w, height: h, frame, message_id, chat_id, job_start } = job;
+                let pixels = match frame {
+                    Ok(pixels) => pixels,
+                    Err(e) => {
+                        metrics::counter!("generator_failures_total").increment(1);
+                        error!("GPU render failed: {}", e);
+                        continue;
+                    }
+                };
+                match encode_and_compress(w, h, &pixels, message_id, chat_id, &mut self.pb_buf, &mut self.scratch) {
+                    Ok(payload) => {
+                        if let Err(e) = publish_tx.send(EncodedJob { payload, job_start }) {
+                            error!("Publish channel closed, stopping encode worker: {}", e);
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        metrics::counter!("generator_failures_total").increment(1);
+                        error!("Job failed: {}", e);
                     }
                 }
-                Err(e) => {
-                    metrics::counter!("generator_failures_total").increment(1);
-                    error!("Job failed: {}", e);
-                }
+                let _ = recycle_tx.try_send(pixels);
             }
-            let _ = recycle_tx.try_send(pixels);
         }
     }
 }
