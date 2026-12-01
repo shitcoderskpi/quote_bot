@@ -1,241 +1,361 @@
-use async_channel::{Receiver, Sender};
-use vello::wgpu;
+use crate::pipeline::metrics::record_stage;
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use std::time::Instant;
+use prost::bytes::BytesMut;
+use smallvec::SmallVec;
+use vello::wgpu::{self, Backends};
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
-use vello::wgpu::Backends;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
-pub struct GpuContext {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    renderer: Renderer,
-}
+const READBACK_POOL_MAX: usize = 4;
+const PIXEL_POOL_MAX: usize = 16;
 
-pub struct RenderContext {
-    tx: Sender<SceneTask>,
-    handles: Vec<JoinHandle<()>>
-}
+type MapResult = Result<(), wgpu::BufferAsyncError>;
 
+/// Scene stage output. The GPU worker consumes the scene and, when a
+/// scene-recycle channel is wired, hands it back to the scene stage's pool.
 pub struct SceneTask {
-    scene: Scene,
-    width: u32,
-    height: u32,
-    tx: oneshot::Sender<Result<(u32, u32, Vec<u8>), String>>,
+    pub scene: Scene,
+    pub width: u32,
+    pub height: u32,
+    pub message_id: i64,
+    pub chat_id: i64,
+    pub job_start: Instant,
 }
 
 impl SceneTask {
-    pub fn new(scene: Scene, width: u32, height: u32) -> (oneshot::Receiver<Result<(u32, u32, Vec<u8>), String>>, Self) {
-        let (tx, rx) = oneshot::channel();
-        (rx, Self{
-            scene,
-            width,
-            height,
-            tx
-        })
+    /// Convenience constructor for tests, benches and golden runs.
+    pub fn new(scene: Scene, width: u32, height: u32) -> Self {
+        Self { scene, width, height, message_id: 0, chat_id: 0, job_start: Instant::now() }
     }
 }
 
+/// GPU stage output. Render errors travel as `Err` so a bad frame never
+/// stalls the pipeline; the encode stage counts it as one failure.
+pub struct RenderedJob {
+    pub width: u32,
+    pub height: u32,
+    pub frame: Result<BytesMut, String>,
+    pub message_id: i64,
+    pub chat_id: i64,
+    pub job_start: Instant,
+}
+
+struct Target {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    buffer: wgpu::Buffer,
+}
+
+struct GpuContext {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: Renderer,
+    targets: Vec<Target>,
+    map_tx: Sender<MapResult>,
+    map_rx: Receiver<MapResult>,
+}
+
+/// Handle to the GPU stage: `gpu_workers` threads, worker `i` bound to adapter
+/// `i % num_adapters` with its own device and renderer, all fed by one MPMC
+/// task channel.
+///
+/// With external `scene_rx` / `out_tx` ends (main, calibrator) the workers use
+/// the bounded stage queues. Otherwise an internal unbounded pair is used,
+/// addressed through `send_render_task` / `output_receiver`.
+pub struct RenderContext {
+    tx: Sender<SceneTask>,
+    out_rx: Receiver<RenderedJob>,
+}
+
 impl RenderContext {
-    pub async fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let (tx, rx) = async_channel::unbounded::<SceneTask>();
-        let instance = wgpu::Instance::default();
-        let mut handles = Vec::new();
-        for adapter in instance.enumerate_adapters(Backends::PRIMARY).await {
-            let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("generator"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                ..Default::default()
-            }).await?;
-
-            let renderer = Renderer::new(
-                &device,
-                RendererOptions {
-                    use_cpu: false,
-                    antialiasing_support: AaSupport::area_only(),
-                    num_init_threads: None,
-                    pipeline_cache: None,
-                },
-            )?;
-
-            let ctx = GpuContext {
-                device,
-                queue,
-                renderer
-            };
-            let handle = tokio::spawn(Self::worker(ctx, rx.clone()));
-
-            handles.push(handle);
-        }
-
-        Ok(Self { tx, handles })
+    /// One worker per adapter.
+    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_configured(0, None, None, None, None)
     }
 
-    pub async fn send_render_task(
-        &mut self,
-        task: SceneTask
+    /// One worker per adapter, with pixel-buffer recycling.
+    pub fn new_with_pixel_recycle(
+        recycle_rx: Receiver<BytesMut>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_configured(0, None, None, Some(recycle_rx), None)
+    }
+
+    /// Submits a task on the internal channel. Fails when external stage
+    /// channels are wired.
+    pub fn send_render_task(
+        &self,
+        task: SceneTask,
+    ) -> Result<(), crossbeam_channel::SendError<SceneTask>> {
+        self.tx.send(task)
+    }
+
+    pub fn output_receiver(&self) -> Receiver<RenderedJob> {
+        self.out_rx.clone()
+    }
+
+    /// `gpu_workers == 0` means one worker per adapter. `pixel_recycle`
+    /// returns consumed pixel buffers from the encode stage; `scene_recycle`
+    /// returns consumed scenes to the scene stage.
+    pub fn new_configured(
+        gpu_workers: usize,
+        scene_rx: Option<Receiver<SceneTask>>,
+        out_tx: Option<Sender<RenderedJob>>,
+        pixel_recycle: Option<Receiver<BytesMut>>,
+        scene_recycle: Option<Sender<Scene>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let (tx, rx) = unbounded::<SceneTask>();
+        let (out_tx_internal, out_rx) = unbounded::<RenderedJob>();
+        let task_rx = scene_rx.unwrap_or(rx);
+        let out = out_tx.unwrap_or(out_tx_internal);
+
+        let adapters = pollster::block_on(wgpu::Instance::default().enumerate_adapters(Backends::PRIMARY));
+        if adapters.is_empty() {
+            return Err("no GPU adapter available".into());
+        }
+        let workers = if gpu_workers == 0 { adapters.len() } else { gpu_workers };
+
+        for i in 0..workers {
+            let ctx = GpuContext::new(&adapters[i % adapters.len()])?;
+            let rx = task_rx.clone();
+            let out = out.clone();
+            let pixel_recycle = pixel_recycle.clone();
+            let scene_recycle = scene_recycle.clone();
+            std::thread::Builder::new()
+                .name(format!("gpu-worker-{i}"))
+                .spawn(move || Self::worker(ctx, rx, out, pixel_recycle, scene_recycle))?;
+        }
+
+        Ok(Self { tx, out_rx })
+    }
+
+    fn worker(
+        mut ctx: GpuContext,
+        rx: Receiver<SceneTask>,
+        out: Sender<RenderedJob>,
+        pixel_recycle: Option<Receiver<BytesMut>>,
+        scene_recycle: Option<Sender<Scene>>,
     ) {
-        self.tx.send(task).await.unwrap()
+        let mut pixel_pool: SmallVec<[BytesMut; PIXEL_POOL_MAX]> = SmallVec::new();
+        while let Ok(SceneTask { scene, width, height, message_id, chat_id, job_start }) = rx.recv() {
+            if let Some(recycle) = &pixel_recycle {
+                while let Ok(buf) = recycle.try_recv() {
+                    pixel_pool.push(buf);
+                }
+                pixel_pool.truncate(PIXEL_POOL_MAX);
+            }
+            let pixels = take_buffer(&mut pixel_pool, (width * 4) as usize * height as usize);
+
+            let t = Instant::now();
+            let frame = ctx.render_one(&scene, width, height, pixels);
+            record_stage("gen_gpu", t);
+
+            let sent = out.send(RenderedJob { width, height, frame, message_id, chat_id, job_start });
+
+            // Recycled regardless of render outcome; dropped when the pool is full.
+            if let Some(scenes) = &scene_recycle {
+                let _ = scenes.try_send(scene);
+            }
+
+            if sent.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Takes a pooled buffer with enough capacity for `needed` bytes, or allocates one.
+fn take_buffer(pool: &mut SmallVec<[BytesMut; PIXEL_POOL_MAX]>, needed: usize) -> BytesMut {
+    match pool.iter().position(|b| b.capacity() >= needed) {
+        Some(i) => {
+            let mut buf = pool.swap_remove(i);
+            buf.clear();
+            buf
+        }
+        None => BytesMut::with_capacity(needed),
+    }
+}
+
+impl GpuContext {
+    fn new(adapter: &wgpu::Adapter) -> Result<Self, Box<dyn std::error::Error>> {
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("generator"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))?;
+
+        let renderer = Renderer::new(
+            &device,
+            RendererOptions {
+                use_cpu: false,
+                antialiasing_support: AaSupport::area_only(),
+                num_init_threads: None,
+                pipeline_cache: None,
+            },
+        )?;
+
+        let (map_tx, map_rx) = bounded(1);
+        Ok(Self {
+            device,
+            queue,
+            renderer,
+            targets: Vec::with_capacity(READBACK_POOL_MAX),
+            map_tx,
+            map_rx,
+        })
     }
 
-    async fn worker(mut ctx: GpuContext, rx: Receiver<SceneTask>) {
-        while let Ok(task) = rx.recv().await {
-            let width = task.width;
-            let height = task.height;
-            let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("render_target"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-            let params = RenderParams {
-                base_color: vello::peniko::Color::TRANSPARENT,
-                width,
-                height,
-                antialiasing_method: AaConfig::Area,
-            };
-
-            if let Err(e) = ctx.renderer
-                .render_to_texture(&ctx.device, &ctx.queue, &task.scene, &view, &params) {
-                task.tx.send(Err(format!("Failed to render scene to a texture: {}", e))).ok();
-                continue;
-            }
-
-            let padded_bytes_per_row = (task.width * 4 + 255) & !255;
-            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("readback"),
-                size: (padded_bytes_per_row * task.height) as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-
-            let mut encoder = ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(padded_bytes_per_row),
-                        rows_per_image: Some(task.height),
-                    },
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            ctx.queue.submit(std::iter::once(encoder.finish()));
-
-            let buffer_slice = buffer.slice(..);
-            let (tx_gpu, rx_gpu) = std::sync::mpsc::channel();
-            buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-                tx_gpu.send(result).unwrap();
-            });
-            if let Err(e) = ctx.device
-                .poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
-                task.tx.send(Err(format!("Failed to poll on render task: {}", e))).ok();
-                continue;
-            }
-
-            if let Err(e) = rx_gpu.recv() {
-                task.tx.send(Err(format!("Failed to send task to a GPU: {}", e))).ok();
-                continue;
-            }
-
-            let mapped = match buffer_slice.get_mapped_range(){
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-
-            let unpadded_bytes_per_row = task.width * 4;
-            let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * task.height) as usize);
-            for row in 0..task.height {
-                let start = (row * padded_bytes_per_row) as usize;
-                let end = start + unpadded_bytes_per_row as usize;
-                pixels.extend_from_slice(&mapped[start..end]);
-            }
-
-            drop(mapped);
-            buffer.unmap();
-
-            task.tx.send(Ok((width, height, pixels))).ok();
+    fn take_target(&mut self, width: u32, height: u32, padded: u32) -> Target {
+        if let Some(i) = self.targets.iter().position(|t| t.width == width && t.height == height) {
+            return self.targets.swap_remove(i);
         }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("render_target"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: padded as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Target { width, height, texture, view, buffer }
+    }
+
+    fn render_one(
+        &mut self,
+        scene: &Scene,
+        width: u32,
+        height: u32,
+        mut pixels: BytesMut,
+    ) -> Result<BytesMut, String> {
+        let limits = self.device.limits();
+        let max_dim = limits.max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(format!("unsupported frame size {width}x{height}"));
+        }
+        let padded = (width * 4 + 255) & !255;
+        if padded as u64 * height as u64 > limits.max_buffer_size {
+            return Err(format!("frame {width}x{height} exceeds max buffer size"));
+        }
+
+        let target = self.take_target(width, height, padded);
+
+        let params = RenderParams {
+            base_color: vello::peniko::Color::TRANSPARENT,
+            width,
+            height,
+            antialiasing_method: AaConfig::Area,
+        };
+        self.renderer
+            .render_to_texture(&self.device, &self.queue, scene, &target.view, &params)
+            .map_err(|e| format!("Failed to render scene to a texture: {e}"))?;
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &target.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        while self.map_rx.try_recv().is_ok() {}
+        let tx = self.map_tx.clone();
+        let slice = target.buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.try_send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+            .map_err(|e| format!("Failed to poll on render task: {e}"))?;
+        self.map_rx
+            .recv()
+            .map_err(|_| "GPU map_async callback was not invoked".to_owned())?
+            .map_err(|e| format!("GPU buffer map failed: {e}"))?;
+
+        let row = (width * 4) as usize;
+        let needed = row * height as usize;
+        pixels.clear();
+        pixels.reserve(needed);
+        {
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|_| "get_mapped_range failed".to_owned())?;
+            let data: &[u8] = &mapped;
+            if padded as usize == row {
+                pixels.extend_from_slice(&data[..needed]);
+            } else {
+                for r in data.chunks_exact(padded as usize).take(height as usize) {
+                    pixels.extend_from_slice(&r[..row]);
+                }
+            }
+        }
+        target.buffer.unmap();
+
+        if self.targets.len() >= READBACK_POOL_MAX {
+            self.targets.remove(0);
+        }
+        self.targets.push(target);
+
+        Ok(pixels)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::oneshot::error::RecvError;
     use super::*;
 
-    fn extract(rx: Result<Result<(u32, u32, Vec<u8>), String>, RecvError>) -> (u32, u32, Vec<u8>) {
-        let (w, h, pixels) = match rx {
-            Ok(Ok(data)) => data,
-            Ok(Err(e)) => panic!("{}", e),
-            Err(e) => panic!("GPU worker died before responding: {}", e),
-        };
-        (w, h, pixels)
+    fn render(ctx: &RenderContext, scene: Scene, w: u32, h: u32) -> Result<BytesMut, String> {
+        ctx.send_render_task(SceneTask::new(scene, w, h)).expect("GPU stage is gone");
+        match ctx.output_receiver().recv() {
+            Ok(job) => job.frame,
+            Err(e) => panic!("GPU worker died before responding: {e}"),
+        }
     }
 
-    #[tokio::test]
-    async fn render_context_creation() {
-        let ctx = RenderContext::new().await;
+    #[test]
+    fn render_context_creation() {
+        let ctx = RenderContext::new();
         assert!(ctx.is_ok(), "Failed to create RenderContext: {:?}", ctx.err());
     }
 
-    #[tokio::test]
-    async fn render_empty_scene() {
-        let mut ctx = RenderContext::new().await.expect("No GPU available");
+    #[test]
+    fn render_scene_returns_correct_dimensions() {
+        let ctx = RenderContext::new().expect("No GPU available");
         let scene = Scene::new();
-        let (rx, task) = SceneTask::new(scene, 10, 10);
-        ctx.send_render_task(task).await;
-        let (w, h, pixels) = extract(rx.await);
-        assert_eq!(w, 10);
-        assert_eq!(h, 10);
-        assert_eq!(pixels.len(), (10 * 10 * 4) as usize);
-    }
-
-    #[tokio::test]
-    async fn render_scene_returns_correct_dimensions() {
-        let mut ctx = RenderContext::new().await.expect("No GPU available");
-        let scene = Scene::new();
-        for &(sw, sh) in &[(1, 1), (64, 64), (100, 200), (300, 150)] {
-            let (rx, task) = SceneTask::new(scene.clone(), sw, sh);
-            ctx.send_render_task(task).await;
-            let (w, h, pixels) = extract(rx.await);
-            assert_eq!(w, sw, "width mismatch");
-            assert_eq!(h, sh, "height mismatch");
+        for &(sw, sh) in &[(1, 1), (10, 10), (64, 64), (100, 200), (300, 150)] {
+            let pixels = render(&ctx, scene.clone(), sw, sh).unwrap();
             assert_eq!(pixels.len(), (sw * sh * 4) as usize);
         }
     }
 
-    #[tokio::test]
-    async fn render_filled_rect_has_nonzero_pixels() {
+    #[test]
+    fn render_filled_rect_has_nonzero_pixels() {
         use vello::kurbo::{Affine, Rect};
         use vello::peniko::{Brush, Fill};
 
-        let mut ctx = RenderContext::new().await.expect("No GPU available");
+        let ctx = RenderContext::new().expect("No GPU available");
         let mut scene = Scene::new();
         scene.fill(
             Fill::NonZero,
@@ -244,23 +364,54 @@ mod tests {
             None,
             &Rect::new(0.0, 0.0, 10.0, 10.0),
         );
-
-        let (rx, task) = SceneTask::new(scene.clone(), 10, 10);
-        ctx.send_render_task(task).await;
-        let (w, h, pixels) = extract(rx.await);
-        assert_eq!(w, 10);
-        assert_eq!(h, 10);
-        let has_nonzero = pixels.iter().any(|&p| p != 0);
-        assert!(has_nonzero, "Scene with filled rect should have non-zero pixels");
+        let pixels = render(&ctx, scene, 10, 10).unwrap();
+        assert!(pixels.iter().any(|&p| p != 0));
     }
 
-    #[tokio::test]
-    async fn render_transparent_scene_is_empty() {
-        let mut ctx = RenderContext::new().await.expect("No GPU available");
-        let scene = Scene::new();
-        let (rx, task) = SceneTask::new(scene.clone(), 4, 4);
-        ctx.send_render_task(task).await;
-        let (_w, _h, pixels) = extract(rx.await);
-        assert!(pixels.iter().all(|&p| p == 0), "Empty scene should be fully transparent");
+    #[test]
+    fn render_transparent_scene_is_empty() {
+        let ctx = RenderContext::new().expect("No GPU available");
+        let pixels = render(&ctx, Scene::new(), 4, 4).unwrap();
+        assert!(pixels.iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn invalid_sizes_get_an_error_result() {
+        let ctx = RenderContext::new().expect("No GPU available");
+        let out = ctx.output_receiver();
+        for &(w, h) in &[(0, 10), (10, 0), (1 << 20, 10)] {
+            ctx.send_render_task(SceneTask::new(Scene::new(), w, h)).unwrap();
+            assert!(out.recv().unwrap().frame.is_err());
+        }
+    }
+
+    #[test]
+    fn pooled_targets_and_pixel_buffers_are_reused_cleanly() {
+        use vello::kurbo::{Affine, Rect};
+        use vello::peniko::{Brush, Fill};
+
+        let (rtx, rrx) = bounded::<BytesMut>(4);
+        let ctx = RenderContext::new_with_pixel_recycle(rrx).expect("No GPU available");
+        let mut filled = Scene::new();
+        filled.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &Brush::Solid(vello::peniko::Color::from_rgb8(255, 0, 0)),
+            None,
+            &Rect::new(0.0, 0.0, 8.0, 8.0),
+        );
+        let first = render(&ctx, filled, 8, 8).unwrap();
+        rtx.send(first).unwrap();
+        let second = render(&ctx, Scene::new(), 8, 8).unwrap();
+        assert!(second.iter().all(|&p| p == 0), "stale pixels leaked through reuse");
+    }
+
+    #[test]
+    fn scene_recycle_returns_consumed_scenes() {
+        let (stx, srx) = unbounded::<Scene>();
+        let ctx = RenderContext::new_configured(0, None, None, None, Some(stx))
+            .expect("No GPU available");
+        let _ = render(&ctx, Scene::new(), 8, 8).unwrap();
+        assert!(srx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
     }
 }

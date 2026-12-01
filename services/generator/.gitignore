@@ -1,3 +1,5 @@
 src/proto/
 flamegraph*
 perf*
+*bin
+*ini

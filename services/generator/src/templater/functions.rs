@@ -5,9 +5,10 @@ use crate::primitives::shape::{Corners, ShapeKind};
 use crate::primitives::text::{RichText, Span, SpoilerStyle, TextAlign};
 use crate::templater::image::SteelImage;
 use crate::templater::types::TextMod::Weight;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use steel::SteelErr;
 use steel::rerrs::ErrorKind;
 use steel::rvals::{FromSteelVal, SteelVal};
@@ -360,7 +361,7 @@ fn fn_stroke(paint: SteelPaint, width: SchemeNumber) -> ShapeMod {
 
 fn fn_direction(val: SteelVal) -> Result<StyleMod, SteelErr> {
     let s = symbol_str(&val, "direction")?;
-    match s.as_str() {
+    match s.as_ref() {
         "row" => Ok(StyleMod::Direction(FlexDirection::Row)),
         "column" => Ok(StyleMod::Direction(FlexDirection::Column)),
         "row-reverse" => Ok(StyleMod::Direction(FlexDirection::RowReverse)),
@@ -376,7 +377,7 @@ fn fn_direction(val: SteelVal) -> Result<StyleMod, SteelErr> {
 
 fn fn_align_items(val: SteelVal) -> Result<StyleMod, SteelErr> {
     let s = symbol_str(&val, "align-items")?;
-    let ai = match s.as_str() {
+    let ai = match s.as_ref() {
         "start" | "flex-start" => Some(AlignItems::FLEX_START),
         "end" | "flex-end" => Some(AlignItems::FLEX_END),
         "center" => Some(AlignItems::CENTER),
@@ -394,7 +395,7 @@ fn fn_align_items(val: SteelVal) -> Result<StyleMod, SteelErr> {
 
 fn fn_justify_content(val: SteelVal) -> Result<StyleMod, SteelErr> {
     let s = symbol_str(&val, "justify-content")?;
-    let jc = match s.as_str() {
+    let jc = match s.as_ref() {
         "start" | "flex-start" => Some(JustifyContent::FLEX_START),
         "end" | "flex-end" => Some(JustifyContent::FLEX_END),
         "center" => Some(JustifyContent::CENTER),
@@ -413,7 +414,7 @@ fn fn_justify_content(val: SteelVal) -> Result<StyleMod, SteelErr> {
 
 fn fn_display(val: SteelVal) -> Result<StyleMod, SteelErr> {
     let s = symbol_str(&val, "display")?;
-    match s.as_str() {
+    match s.as_ref() {
         "flex" => Ok(StyleMod::Display(Display::Flex)),
         "none" => Ok(StyleMod::Display(Display::None)),
         _ => Err(SteelErr::new(ErrorKind::BadSyntax,
@@ -424,7 +425,7 @@ fn fn_display(val: SteelVal) -> Result<StyleMod, SteelErr> {
 
 fn fn_position(val: SteelVal) -> Result<StyleMod, SteelErr> {
     let s = symbol_str(&val, "position")?;
-    match s.as_str() {
+    match s.as_ref() {
         "absolute" => Ok(StyleMod::Position(Position::Absolute)),
         "relative" => Ok(StyleMod::Position(Position::Relative)),
         _ => Err(SteelErr::new(ErrorKind::BadSyntax,
@@ -514,7 +515,7 @@ fn fn_wrap(b: bool) -> TextMod { TextMod::Wrap(b) }
 
 fn fn_text_align(val: SteelVal) -> Result<TextMod, SteelErr> {
     let s = symbol_str(&val, "align")?;
-    match s.as_str() {
+    match s.as_ref() {
         "start" | "left" => Ok(TextMod::Align(TextAlign::Start)),
         "center" => Ok(TextMod::Align(TextAlign::Center)),
         "end" | "right" => Ok(TextMod::Align(TextAlign::End)),
@@ -528,7 +529,7 @@ fn fn_text_align(val: SteelVal) -> Result<TextMod, SteelErr> {
 
 fn fn_overflow_wrap(val: SteelVal) -> Result<TextMod, SteelErr> {
     let s = symbol_str(&val, "overflow-wrap")?;
-    match s.as_str() {
+    match s.as_ref() {
         "normal" => Ok(TextMod::OverflowWrap(parley::OverflowWrap::Normal)),
         "anywhere" => Ok(TextMod::OverflowWrap(parley::OverflowWrap::Anywhere)),
         "break-word" => Ok(TextMod::OverflowWrap(parley::OverflowWrap::BreakWord)),
@@ -541,7 +542,7 @@ fn fn_overflow_wrap(val: SteelVal) -> Result<TextMod, SteelErr> {
 
 fn fn_spoiler(val: SteelVal) -> Result<TextMod, SteelErr> {
     let s = symbol_str(&val, "spoiler")?;
-    match s.as_str() {
+    match s.as_ref() {
         "none" => Ok(TextMod::SpoilerStyle(SpoilerStyle::None)),
         "tg-masked" => Ok(TextMod::SpoilerStyle(SpoilerStyle::TgMasked)),
         "tg-overlay" => Ok(TextMod::SpoilerStyle(SpoilerStyle::TgOverlay)),
@@ -705,10 +706,13 @@ fn fn_make_image(data: SteelVal, args: SteelVal) -> Result<SchemeNode, SteelErr>
     }
 
     // TODO: cache
-    let options: DecoderOptions = DecoderOptions::default()
-        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    // Shared decoder options: fixed RGBA output colorspace for every
+    // make-image call, built once instead of per invocation.
+    static JPEG_OPTIONS: LazyLock<DecoderOptions> = LazyLock::new(|| {
+        DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA)
+    });
 
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(image.as_slice()), options);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(image.as_slice()), *JPEG_OPTIONS);
     decoder.decode_headers().map_err(|e| SteelErr::new(ErrorKind::Generic, format!("decoder headers error: {}", e)))?;
     let info = decoder.info().unwrap();
     let rgb = decoder.decode()
@@ -723,8 +727,7 @@ fn fn_make_image(data: SteelVal, args: SteelVal) -> Result<SchemeNode, SteelErr>
     };
     let image_brush = Arc::new(ImageBrush::new(vello_image));
 
-    let arg_list = steel_list_to_vec(&args)?;
-    let clip_shape = if let Some(item) = arg_list.first() {
+    let clip_shape = if let Some(item) = steel_list_first(&args)? {
         Some(SteelShapeKind::from_steelval(item)?)
     } else {
         None
@@ -829,10 +832,10 @@ fn fn_make_sweep_gradient(args: SteelVal) -> Result<SteelPaint, SteelErr> {
     }))
 }
 
-fn symbol_str(val: &SteelVal, fn_name: &str) -> Result<String, SteelErr> {
+fn symbol_str<'a>(val: &'a SteelVal, fn_name: &str) -> Result<Cow<'a, str>, SteelErr> {
     match val {
-        SteelVal::SymbolV(s) => Ok(s.to_string()),
-        SteelVal::StringV(s) => Ok(s.to_string()),
+        SteelVal::SymbolV(s) => Ok(Cow::Borrowed(s.as_str())),
+        SteelVal::StringV(s) => Ok(Cow::Borrowed(s.as_str())),
         _ => Err(SteelErr::new(
             ErrorKind::BadSyntax,
             format!("{}: expected a symbol (e.g., 'row), got {:?}", fn_name, val)
@@ -847,6 +850,25 @@ fn steel_list_to_vec(val: &SteelVal) -> Result<Vec<&SteelVal>, SteelErr> {
         _ => {
             if is_void_or_empty(val) {
                 Ok(Vec::new())
+            } else {
+                Err(SteelErr::new(
+                    ErrorKind::BadSyntax,
+                    format!("expected a list, got {:?}", val)
+                ))
+            }
+        }
+    }
+}
+
+/// Like `steel_list_to_vec(...).first()`, but without building the Vec —
+/// for call sites that only ever look at the head of the list.
+fn steel_list_first(val: &SteelVal) -> Result<Option<&SteelVal>, SteelErr> {
+    match val {
+        SteelVal::ListV(l) => Ok(l.iter().next()),
+        SteelVal::Void => Ok(None),
+        _ => {
+            if is_void_or_empty(val) {
+                Ok(None)
             } else {
                 Err(SteelErr::new(
                     ErrorKind::BadSyntax,

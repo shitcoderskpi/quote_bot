@@ -1,213 +1,113 @@
-use prost::bytes::Bytes;
-use std::collections::HashMap;
+use crossbeam_channel::{bounded, unbounded};
 use prost::bytes::BytesMut;
-use steel::compiler::program::Executable;
-use steel::rerrs::ErrorKind;
-use steel::SteelErr;
-use tracing::{error, info};
+use quote_generator::pipeline::calibration;
+use quote_generator::pipeline::{self, QueuedJob};
+use quote_generator::renderer::{RenderedJob, SceneTask};
+use quote_generator::{config, renderer};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tracing::{info};
 use tracing_subscriber::EnvFilter;
-use vello::Scene;
-use webpx::{Encoder, Preset, Unstoppable};
-use crate::renderer::SceneTask;
-use crate::templater::Templater;
+use quote_generator::pipeline::spawn::{spawn_dequeue, spawn_encode_workers, spawn_publishers, spawn_scene_workers};
 
-mod compressor;
-mod config;
-mod nats_queue;
-mod templater;
-mod primitives;
-mod renderer;
-
-pub mod proto;
-
-async fn process_job(
-    raw: &[u8],
-    cfg: &config::Config,
-    templater: &mut Templater,
-    themes: &HashMap<String, Executable>,
-    renderer: &mut primitives::Renderer,
-    render_ctx: &mut renderer::RenderContext,
-    buf: &mut BytesMut,
-    pb_buf: &mut Vec<u8>
-) -> Result<(), Box<dyn std::error::Error>> {
-    use prost::Message;
-    let req = proto::quote::QuoteRequest::decode(raw)?;
-
-    let chat_id = req.chat_id;
-    let message_id = req.messages.last().map(|m| m.message_id).unwrap_or(0);
-    let dpi = req.dpi.unwrap_or(cfg.dpi as u32) as f32;
-    let theme = if req.theme.is_empty() { "light" } else { &req.theme };
-
-    let executable = themes.get(theme).ok_or_else(|| format!("Template {} not found", theme))?;
-
-    let node_tree = templater.render_template(executable, req)?;
-
-    let viewport = primitives::Viewport { width: 1.0, height: 1.0 };
-
-    let (width, height, root_id) = renderer.compute_layout(&node_tree, viewport)?;
-    let mut scene = Scene::new();
-
-    renderer.render(&mut scene, &node_tree, root_id);
-
-    let scale = dpi as f64 / 96.0;
-    let scaled_width = (width * scale).ceil() as u32;
-    let scaled_height = (height * scale).ceil() as u32;
-
-    let mut scaled_scene = Scene::new();
-    scaled_scene.append(&scene, Some(vello::kurbo::Affine::scale(scale)));
-
-    let (rx, task) = SceneTask::new(scaled_scene, scaled_width, scaled_height);
-    render_ctx.send_render_task(task).await;
-    let (w, h, pixels) = match rx.await {
-        Ok(Ok(data)) => data,
-        Ok(Err(e)) => panic!("{}", e),
-        Err(e) => panic!("GPU worker died before responding: {}", e),
-    };
-    info!("Rendered {}x{}", w, h);
-
-    let webp_data = Encoder::new_rgba(pixels.as_slice(), w, h)
-        .preset(Preset::Text)
-        .lossless(true)
-        .method(0)
-        .encode(Unstoppable)?;
-
-    let result_img = proto::quote::ResultImage {
-        image: webp_data,
-        message_id,
-        chat_id
-    };
-
-    pb_buf.clear();
-    result_img.encode(pb_buf)?;
-
-    buf.resize(compressor::max_compressed_size(pb_buf.len()), 0);
-
-    let n = compressor::compress(pb_buf, 4, buf.as_mut())?;
-    buf.truncate(n);
-
-    Ok(())
-}
-
-async fn read_and_compile_templates<'a>(dir: &String, templater: &mut Templater) -> Result<HashMap<String, Executable>, SteelErr> {
-    let mut map = HashMap::new();
-    let mut tasks = Vec::new();
-    
-    if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(ext) = path.extension() {
-                    if ext == "scm" {
-                        let name = path.file_stem()
-                            .unwrap()
-                            .to_string_lossy()
-                            .to_string();
-                        tasks.push(tokio::spawn(async move {
-                            let content = tokio::fs::read_to_string(&path)
-                                .await
-                                .unwrap_or_default();
-                            (name, content)
-                        }));
-                    }
-                }
-            }
-        }
-    }
-    
-    for task in tasks {
-        if let Ok((name, content)) = task.await {
-            match templater.compile(content){
-                Ok(exec) => {
-                    map.insert(name, exec);
-                },
-                Err(e) => {
-                    return Err(SteelErr::new(
-                        ErrorKind::Parse,
-                        format!("Failed to compile template {}: {}", name, e)
-                    ));
-                }
-            }
-        }
-    }
-
-    Ok(map)
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("generator=info".parse()?))
         .init();
 
-    let cfg = config::Config::from_env()?;
-    let mut templater = Templater::new();
-    
-    let mut renderer = primitives::Renderer::new();
-    
-    let mut render_ctx = renderer::RenderContext::new()
-        .await
-        .expect("Failed to initialize GPU render context");
+    // Registered before anything else is spawned so an early signal is never
+    // lost. A second signal hits the conditional handler and exits with 130;
+    // the first wakes the iterator below and starts the graceful drain.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    for sig in [SIGINT, SIGTERM] {
+        signal_hook::flag::register_conditional_shutdown(sig, 130, shutdown.clone())?;
+    }
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
 
-    info!("Compiling template schemes...");
-    let themes = read_and_compile_templates(
-        &cfg.templates_dir,
-        &mut templater
-    ).await?;
+    // Tokio serves NATS I/O only. Entering it lets runtime-dependent init
+    // (the metrics exporter) work from this synchronous main.
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let _guard = runtime.enter();
+
+    let cfg = Arc::new(config::Config::from_env().map_err(|e| e.to_string())?);
+
+    // Resolved before metrics and NATS so calibration measurements stay out of
+    // the Prometheus series and no synthetic result reaches the results stream.
+    let resolution = calibration::resolve(&cfg);
+    let workers = resolution.workers;
+    info!(
+        "Stage layout: scene workers: {}, GPU workers: {}, encode workers: {}, publishers: {}",
+        workers.scene, workers.gpu, workers.encode, cfg.publish_conns
+    );
+
+    pipeline::metrics::init(cfg.metrics_addr.as_str())?;
+
+    // Scene->GPU and GPU->encode are bounded so finished scenes and multi-MB
+    // pixel buffers cannot pile up. The other queues carry small payloads.
+    let (job_tx, job_rx) = unbounded::<QueuedJob>();
+    let (scene_tx, scene_rx) = bounded::<SceneTask>(workers.gpu + 4);
+    let (render_tx, render_rx) = bounded::<RenderedJob>(workers.encode + 2);
+    let (publish_tx, publish_rx) = unbounded::<pipeline::EncodedJob>();
+    let (recycle_tx, recycle_rx) = bounded::<BytesMut>(workers.scene + 2 * workers.encode + 4);
+    let (scene_recycle_tx, scene_recycle_rx) = bounded::<vello::Scene>(16);
+
+    // Shutdown cascades through channel closure, so the handle is not kept.
+    renderer::RenderContext::new_configured(
+        workers.gpu,
+        Some(scene_rx),
+        Some(render_tx),
+        Some(recycle_rx),
+        Some(scene_recycle_tx),
+    ).expect("Failed to initialize GPU render context");
+
+    spawn_scene_workers(workers.scene, &cfg, &job_rx, &scene_tx, &scene_recycle_rx)?;
+    drop(job_rx);
+    drop(scene_tx);
+    drop(scene_recycle_rx);
+
+    spawn_encode_workers(workers.encode, &render_rx, &publish_tx, &recycle_tx)?;
+    drop(render_rx);
+    drop(publish_tx);
+    drop(recycle_tx);
 
     info!("Connecting to NATS at {}", cfg.nats_url);
-    let mut queue = nats_queue::NatsQueue::connect(&cfg.nats_url).await?;
-    let mut decmpd: Vec<u8> = Vec::new();
-    let mut pb_buf: Vec<u8> = Vec::new();
-    let mut cmpd = BytesMut::with_capacity(64 * 1024);
 
-    loop {
-        cmpd.clear();
-        decmpd.clear();
+    let jobs_published = Arc::new(AtomicU64::new(0));
+    let publishers = spawn_publishers(&runtime, &cfg, &publish_rx, &jobs_published)?;
+    drop(publish_rx);
 
-        let payload = tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("Received Ctrl+C, shutting down gracefully...");
-                break;
-            }
-            res = queue.dequeue(&cfg.queue_name) => {
-                match res {
-                    Ok(Some(p)) => p,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        error!("Error getting job: {}", e);
-                        continue;
-                    }
-                }
-            }
-        };
-        match compressor::decompress(payload.as_ref(), &mut decmpd) {
-            Ok(r) => r,
-            Err(e) => {
-                error!("Failed to decompress job: {}", e);
-                continue;
-            }
-        };
+    let dequeue = spawn_dequeue(&runtime, &cfg, &shutdown, job_tx.clone());
 
-        match process_job(&decmpd,
-                          &cfg,
-                          &mut templater,
-                          &themes,
-                          &mut renderer,
-                          &mut render_ctx,
-                          &mut cmpd,
-                          &mut pb_buf
-        ).await {
-            Ok(()) => {
-                let out: Bytes = cmpd.split().freeze();
-                if let Err(e) = queue.enqueue(&cfg.results_queue, out).await {
-                    error!("Failed to enqueue result: {}", e);
-                } else {
-                    info!("Pushed result for message");
-                }
-            }
-            Err(e) => error!("Job failed: {}", e),
-        }
+    // The monitor holds a `job_tx` clone, so it must be stopped before the
+    // drain or the stage teardown cascade never completes.
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    if resolution.expected_mps.is_some() {
+        let job_tx_monitor = job_tx.clone();
+        calibration::spawn_monitor(
+            &resolution,
+            &cfg,
+            calibration::MonitorHandles {
+                jobs: jobs_published.clone(),
+                job_len: Box::new(move || job_tx_monitor.len()),
+                stop: monitor_stop.clone(),
+            },
+        );
     }
+    drop(job_tx);
+
+    if let Some(sig) = signals.forever().next() {
+        info!("Received signal {sig}, draining in-flight jobs (send again to force quit)...");
+    }
+    shutdown.store(true, Ordering::Relaxed);
+    monitor_stop.store(true, Ordering::Relaxed);
+
+    let _ = runtime.block_on(dequeue);
+    for publisher in publishers {
+        let _ = publisher.join();
+    }
+    info!("Shutdown complete");
 
     Ok(())
 }

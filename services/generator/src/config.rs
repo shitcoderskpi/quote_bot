@@ -1,40 +1,70 @@
 use std::env;
+use crate::small_string::SmallString;
 
 #[derive(Debug)]
 pub struct Config {
-    pub nats_url: String,
-    pub queue_name: String,
-    pub results_queue: String,
-    pub templates_dir: String,
+    pub nats_url: SmallString,
+    pub queue_name: SmallString,
+    pub results_queue: SmallString,
+    pub templates_dir: SmallString,
     pub dpi: f32,
+    pub metrics_addr: SmallString,
+    pub scene_workers: usize,
+    pub gpu_workers: usize,
+    pub encode_workers: usize,
+    pub publish_conns: usize,
+    pub calibration_file: SmallString,
 }
 
 impl Config {
-    pub fn from_env() -> Result<Self, String> {
+    pub fn from_env() -> Result<Self, SmallString> {
         let nats_url = env::var("NATS_URL").unwrap_or("nats://127.0.0.1:4222".to_string());
-        
+
         let queue_name = env::var("QUEUE_NAME").unwrap_or("generate:jobs".to_string());
-        
+
         let results_queue = env::var("RESULTS_QUEUE").unwrap_or("generate:results".to_string());
         let templates_dir = env::var("TEMPLATE").unwrap_or("templates/".to_string());
-        
+
         let md = std::fs::metadata(&templates_dir)
             .map_err(|e| format!("Failed to access TEMPLATE path '{}': {}", templates_dir, e))?;
         if !md.is_dir() {
-            return Err(format!("TEMPLATE path '{}' is not a directory", templates_dir));
+            return Err(format!("TEMPLATE path '{}' is not a directory", templates_dir).into());
         }
-        
+
         let dpi = env::var("DPI")
             .ok()
             .and_then(|p| p.parse::<f32>().ok())
             .unwrap_or(300.0);
 
+        let metrics_addr = env::var("METRICS_ADDR").unwrap_or("127.0.0.1:9100".to_string());
+
+        let parse_usize = |name: &str, default: usize| -> usize {
+            env::var(name).ok()
+                .and_then(|p| p.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(default)
+        };
+        let scene_workers = parse_usize("SCENE_WORKERS", 2);
+        let gpu_workers = env::var("GPU_WORKERS")
+            .ok()
+            .and_then(|p| p.parse::<usize>().ok())
+            .unwrap_or(0);
+        let encode_workers = parse_usize("ENCODE_WORKERS", 3);
+        let publish_conns = parse_usize("PUBLISH_CONNS", 2);
+        let calibration_file = env::var("CALIBRATION_FILE").unwrap_or_default();
+
         Ok(Self {
-            nats_url,
-            queue_name,
-            results_queue,
-            templates_dir,
-            dpi
+            nats_url: nats_url.into(),
+            queue_name: queue_name.into(),
+            results_queue: results_queue.into(),
+            templates_dir: templates_dir.into(),
+            dpi,
+            metrics_addr: metrics_addr.into(),
+            scene_workers,
+            gpu_workers,
+            encode_workers,
+            publish_conns,
+            calibration_file: calibration_file.into(),
         })
     }
 }

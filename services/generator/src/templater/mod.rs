@@ -13,6 +13,7 @@ use steel::rvals::{FromSteelVal, IntoSteelVal, SteelVal};
 use steel::steel_vm::engine::Engine;
 pub use types::SchemeNode;
 use types::TextEntities;
+use crate::small_string::SmallString;
 
 pub struct Symbols {
     username: SteelVal,
@@ -84,8 +85,7 @@ impl Templater {
                 ..Default::default()
             });
 
-        // TODO: NO SSO!!! BAD!!!
-        let initials: String = username
+        let initials: SmallString = username
             .split_whitespace()
             .take(2)
             .filter_map(|w| w.chars().next())

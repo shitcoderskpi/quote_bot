@@ -12,6 +12,7 @@ pyrightconfig.json
 quote_bot/
 infra/.env
 services/logs
+services/calibration/
 cmake-build*/
 *.log
 .vscode/

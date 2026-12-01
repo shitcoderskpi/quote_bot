@@ -1,0 +1,127 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use crossbeam_channel::{Receiver, Sender};
+use prost::bytes::BytesMut;
+use tracing::error;
+use crate::{config, nats_queue, pipeline};
+use crate::pipeline::{EncodeStage, QueuedJob, SceneStage};
+use crate::renderer::{RenderedJob, SceneTask};
+
+pub fn spawn_scene_workers(
+    count: usize,
+    cfg: &Arc<config::Config>,
+    job_rx: &Receiver<QueuedJob>,
+    scene_tx: &Sender<SceneTask>,
+    scene_recycle_rx: &Receiver<vello::Scene>,
+) -> std::io::Result<()> {
+    for i in 0..count {
+        let cfg = cfg.clone();
+        let job_rx = job_rx.clone();
+        let scene_tx = scene_tx.clone();
+        let scene_recycle_rx = scene_recycle_rx.clone();
+        std::thread::Builder::new()
+            .name(format!("scene-{i}"))
+            .spawn(move || match SceneStage::new(cfg, Some(scene_recycle_rx)) {
+                Ok(stage) => stage.run(job_rx, scene_tx),
+                Err(e) => {
+                    error!("Failed to build scene worker: {}", e);
+                    std::process::exit(1);
+                }
+            })?;
+    }
+    Ok(())
+}
+
+pub fn spawn_encode_workers(
+    count: usize,
+    render_rx: &Receiver<RenderedJob>,
+    publish_tx: &Sender<pipeline::EncodedJob>,
+    recycle_tx: &Sender<BytesMut>,
+) -> std::io::Result<()> {
+    for i in 0..count {
+        let render_rx = render_rx.clone();
+        let publish_tx = publish_tx.clone();
+        let recycle_tx = recycle_tx.clone();
+        std::thread::Builder::new()
+            .name(format!("encode-{i}"))
+            .spawn(move || EncodeStage::new().run(render_rx, publish_tx, recycle_tx))?;
+    }
+    Ok(())
+}
+
+pub fn spawn_publishers(
+    runtime: &tokio::runtime::Runtime,
+    cfg: &Arc<config::Config>,
+    publish_rx: &Receiver<pipeline::EncodedJob>,
+    jobs_published: &Arc<AtomicU64>,
+) -> std::io::Result<Vec<JoinHandle<()>>> {
+    let handle = runtime.handle().clone();
+    (0..cfg.publish_conns)
+        .map(|i| {
+            let publish_rx = publish_rx.clone();
+            let cfg = cfg.clone();
+            let handle = handle.clone();
+            let jobs_published = jobs_published.clone();
+            std::thread::Builder::new()
+                .name(format!("publish-{i}"))
+                .spawn(move || {
+                    let mut queue = match handle.block_on(nats_queue::NatsQueue::connect(cfg.nats_url.as_str())) {
+                        Ok(q) => q,
+                        Err(e) => {
+                            error!("Failed to connect to NATS for publishing: {}", e);
+                            std::process::exit(1);
+                        }
+                    };
+                    while let Ok(encoded) = publish_rx.recv() {
+                        let t = Instant::now();
+                        let res = handle.block_on(queue.enqueue(cfg.results_queue.as_str(), encoded.payload));
+                        pipeline::metrics::record_stage("gen_enqueue", t);
+                        match res {
+                            Ok(()) => {
+                                pipeline::metrics::record_stage("gen_job_total", encoded.job_start);
+                                metrics::counter!("generator_jobs_total").increment(1);
+                                jobs_published.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                metrics::counter!("generator_failures_total").increment(1);
+                                error!("Failed to enqueue result: {}", e);
+                            }
+                        }
+                    }
+                })
+        })
+        .collect()
+}
+
+pub fn spawn_dequeue(
+    runtime: &tokio::runtime::Runtime,
+    cfg: &Arc<config::Config>,
+    shutdown: &Arc<AtomicBool>,
+    job_tx: Sender<QueuedJob>,
+) -> tokio::task::JoinHandle<()> {
+    let cfg = cfg.clone();
+    let shutdown = shutdown.clone();
+    runtime.spawn(async move {
+        let mut queue = match nats_queue::NatsQueue::connect(cfg.nats_url.as_str()).await {
+            Ok(q) => q,
+            Err(e) => {
+                error!("Failed to connect to NATS for dequeue: {}", e);
+                std::process::exit(1);
+            }
+        };
+        while !shutdown.load(Ordering::Relaxed) {
+            match queue.dequeue(cfg.queue_name.as_str()).await {
+                Ok(Some(payload)) => {
+                    let job_start = Instant::now();
+                    if job_tx.send(QueuedJob { payload, job_start }).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(e) => error!("Error getting job: {}", e),
+            }
+        }
+    })
+}

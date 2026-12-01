@@ -74,10 +74,43 @@ tail on the last. Multi-message quotes need the local Bot API server, because th
 
 ## Generator service
 
-The generator (`services/generator`) consumes jobs from NATS, renders quote images on the GPU and pushes
-the results back.
+The generator (`services/generator`) consumes jobs from NATS JetStream, renders quote images on the
+GPU (vello/wgpu) and pushes the results back. It is a SEDA pipeline: dequeue → scene workers
+(protobuf decode, Steel template, Taffy layout, vello scene) → GPU workers (render + readback) →
+encode workers (WebP, protobuf, zstd) → publishers.
+
+### Configuration
+
+All generator variables are optional; defaults in parentheses.
+
+| Variable           | Description                                                                                     |
+|--------------------|-------------------------------------------------------------------------------------------------|
+| `NATS_URL`         | NATS endpoint (`nats://127.0.0.1:4222`).                                                        |
+| `QUEUE_NAME`       | Incoming job stream (`generate:jobs`).                                                          |
+| `RESULTS_QUEUE`    | Outgoing result stream (`generate:results`).                                                    |
+| `TEMPLATE`         | Template directory (`templates/`). Must exist; validated at startup.                            |
+| `DPI`              | Default DPI for requests without one (`300`).                                                   |
+| `METRICS_ADDR`     | Prometheus endpoint (`127.0.0.1:9100`; empty disables).                                         |
+| `SCENE_WORKERS`    | Static scene worker default (`2`); calibration overrides it when enabled.                       |
+| `GPU_WORKERS`      | Static GPU worker default (`0` = one per adapter); calibration overrides it when enabled.       |
+| `ENCODE_WORKERS`   | Static encode worker default (`3`); calibration overrides it when enabled.                      |
+| `PUBLISH_CONNS`    | Publisher threads / NATS connections (`2`). Independent of worker calibration.                  |
+| `CALIBRATION_FILE` | Path of the calibration cache. Unset = calibration disabled and the static defaults above win.  |
+
+### Worker-count calibration
+
+Without `CALIBRATION_FILE` the service uses the static defaults above. With it set, the first
+startup measures the real pipeline on a synthetic job mix (~45 s budget), sweeps worker counts with
+coordinate descent and caches the winner keyed by a hardware fingerprint — later startups load it
+instantly. `SCENE_WORKERS`/`GPU_WORKERS`/`ENCODE_WORKERS` only provide the static defaults used
+when calibration is off, unavailable or fails; a calibration result always wins. A drift monitor
+invalidates the cache if live throughput stops matching the calibrated expectation.
+
+On the reference box (Ryzen 5 PRO 7540U, Radeon 740M iGPU, 150 DPI) calibrated settings serve
+~425 msg/s vs ~360 with static defaults; WebP encoding dominates the stage costs.
 
 ### Template
+
 Visual appearance is controlled by template files in services/generator/templates/:
 
 | File        | Theme           |
@@ -86,5 +119,44 @@ Visual appearance is controlled by template files in services/generator/template
 | dark.scm    | Dark            |
 
 Templates use a Steel scheme to build a node layout tree with text, shapes, and gradients.
-The script receives a payload variable with the quote details.
+The script receives a payload variable with the quote details. Templates are compiled at startup,
+so the service must be restarted to pick up edits.
 The full DSL reference is documented in [services/generator/DSL.md](services/generator/DSL.md).
+
+### Documentation
+
+| Document                                        | Contents                                                        |
+|-------------------------------------------------|-----------------------------------------------------------------|
+| [services/generator/ARCHITECTURE.md](services/generator/ARCHITECTURE.md) | Pipeline internals, calibration and drift monitor, metrics, testing. |
+| [services/generator/USERGUIDE.md](services/generator/USERGUIDE.md)       | Operating manual: configuration, calibration, logs, troubleshooting. |
+| [services/generator/DSL.md](services/generator/DSL.md)                   | Template DSL reference.                                          |
+| [services/generator/COVERAGE.md](services/generator/COVERAGE.md)         | Test coverage tooling.                                           |
+
+## Development
+
+### Tests
+
+```bash
+cd services/generator
+cargo test --release                        # unit tests (~285) + golden snapshot test
+UPDATE_SNAPSHOT=1 cargo test --test golden  # regenerate golden pixels after an intended change
+```
+
+The golden test pins the exact pixels of the full render path for a kitchen-sink request
+(all text entities, spoiler, message grouping, non-integer DPI). GPU antialiasing is not
+bit-deterministic, so pixels compare with a small per-byte tolerance; see
+[services/generator/ARCHITECTURE.md](services/generator/ARCHITECTURE.md#testing-and-verification)
+for the details and when to regenerate.
+
+### Benchmarks
+
+```bash
+cargo bench        # criterion: decode/template, layout, WebP+zstd, GPU roundtrip
+```
+
+### End-to-end harness
+
+`tests/test_generator.py` exercises the running service over NATS — 16 render cases, image
+validation, a `--load N` throughput gate and flamegraph profiling. It needs a local
+`nats-server -js` and a running generator (see the file header and
+[services/generator/USERGUIDE.md](services/generator/USERGUIDE.md#development-checklist)).

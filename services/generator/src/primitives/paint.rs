@@ -44,12 +44,11 @@ impl Paint {
         Paint::Solid(color)
     }
     fn build_stops(stops: &[Stop], alpha_factor: f32) -> ColorStops {
-        stops
-            .iter()
-            .map(|s| ColorStop { offset: s.offset, color: s.color.with_alpha(alpha_factor).into() })
-            .collect::<Vec<_>>()
-            .as_slice()
-            .into()
+        ColorStops(
+            stops.iter()
+                .map(|s| ColorStop { offset: s.offset, color: s.color.with_alpha(alpha_factor).into() })
+                .collect(),
+        )
     }
     
     pub fn to_brush(&self, box_w: f64, box_h: f64) -> Brush {

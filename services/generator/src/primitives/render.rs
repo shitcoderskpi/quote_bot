@@ -4,10 +4,11 @@ use crate::primitives::paint::Paint;
 use crate::primitives::spoiler::{spoiler_segments, SpoilerSegment};
 use crate::primitives::text::{Span, SpoilerStyle};
 use parley::layout::{Glyph as ParleyGlyph, PositionedLayoutItem};
-use parley::{FontContext, GlyphRun, LayoutContext, Run};
+use parley::{FontContext, GlyphRun, Layout, LayoutContext, Run};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use smallvec::SmallVec;
@@ -21,6 +22,7 @@ pub struct Renderer {
     font_cx: FontContext,
     layout_cx: LayoutContext<Paint>,
     taffy: TaffyTree<usize>,
+    layouts: HashMap<NodeId, Vec<(Option<f32>, Layout<Paint>)>>,
 }
 
 enum Task<'a> {
@@ -38,16 +40,19 @@ impl Renderer {
             font_cx: FontContext::new(),
             layout_cx: LayoutContext::new(),
             taffy: TaffyTree::new(),
+            layouts: HashMap::new(),
         }
     }
 
     pub fn compute_layout(&mut self, node: &Node, viewport: Viewport)
         -> Result<(f64, f64, NodeId), TaffyError> {
         self.taffy.clear();
+        self.layouts.clear();
         let root_id = self.build_taffy_tree(node);
 
         let font_cx = &mut self.font_cx;
         let layout_cx = &mut self.layout_cx;
+        let layouts = &mut self.layouts;
 
         self.taffy.compute_layout_with_measure(
             root_id,
@@ -55,13 +60,13 @@ impl Renderer {
                 width: AvailableSpace::Definite(viewport.width as f32),
                 height: AvailableSpace::Definite(viewport.height as f32)
             },
-            |inputs, _id, ctx, style| {
+            |inputs, id, ctx, style| {
                 taffy::compute_leaf_layout(
                     inputs,
                     style,
                     |_, _| 0.0,
                     |known_dims, avail_space| {
-                        Self::measure(font_cx, layout_cx, ctx, known_dims, avail_space)
+                        Self::measure(font_cx, layout_cx, layouts, id, ctx, known_dims, avail_space)
                     }
                 )
             }
@@ -73,6 +78,8 @@ impl Renderer {
 
     fn measure(font_cx: &mut FontContext,
                layout_cx: &mut LayoutContext<Paint>,
+               layouts: &mut HashMap<NodeId, Vec<(Option<f32>, Layout<Paint>)>>,
+               id: NodeId,
                ctx: Option<&mut usize>,
                known_dims: Size<Option<f32>>,
                avail_space: Size<AvailableSpace>) -> Size<f32> {
@@ -94,8 +101,19 @@ impl Renderer {
                 },
             };
 
-            let layout = rich.layout(font_cx, layout_cx, max_width.map(|w| w as f64));
-            Size { width: layout.width().ceil(), height: layout.height().ceil() }
+            // Identical shaping constraint -> identical layout. Taffy repeats
+            // the same constraint, so reuse instead of re-shaping.
+            let entry = layouts.get(&id).and_then(|v| {
+                v.iter().find(|(m, _)| *m == max_width)
+            });
+            if let Some((_, layout)) = entry {
+                Size { width: layout.width().ceil(), height: layout.height().ceil() }
+            } else {
+                let layout = rich.layout(font_cx, layout_cx, max_width.map(|w| w as f64));
+                let size = Size { width: layout.width().ceil(), height: layout.height().ceil() };
+                layouts.entry(id).or_default().push((max_width, layout));
+                size
+            }
         } else if let Some(Content::Image { image, .. }) = content {
             let iw = image.image.width as f32;
             let ih = image.image.height as f32;
@@ -107,6 +125,10 @@ impl Renderer {
 
     pub fn render(&mut self, scene: &mut Scene, node: &Node, root_id: NodeId) {
         self.render_taffy_tree(scene, root_id, node, Affine::IDENTITY);
+    }
+
+    pub fn render_scaled(&mut self, scene: &mut Scene, node: &Node, root_id: NodeId, scale: f64) {
+        self.render_taffy_tree(scene, root_id, node, Affine::scale(scale));
     }
 
     fn build_taffy_tree(&mut self, node: &Node) -> NodeId {
@@ -137,7 +159,7 @@ impl Renderer {
         root_node: &'a Node,
         parent_transform: Affine
     ) {
-        const TOLERANCE: f64 = 0.01;
+        const TOLERANCE: f64 = 0.1;
 
         let mut stack: Vec<Task<'a>> = vec![Task::Enter {
             id: root_id,
@@ -193,8 +215,26 @@ impl Renderer {
                     }
                 }
                 Content::Text(rich) => {
-                    let text_layout = rich.layout(&mut self.font_cx, &mut self.layout_cx, Some(w));
-                    draw_text_layout(scene, transform, &text_layout, &rich.spans, rich.spoiler_style, &rich.default_color);
+                    // Reuse a measure-pass layout when the render-time width
+                    // provably yields identical line breaks: greedy breaking
+                    // at `w` reproduces breaking at `max_width` iff every
+                    // measured line fits in `w` (w >= layout width) and the
+                    // shaping bound is not wider than `w` (max_width None, or
+                    // max_width >= w). Any matching entry is equivalent;
+                    // otherwise reshape exactly as before.
+                    let cached = self.layouts.get(&id).and_then(|entries| {
+                        entries.iter().find_map(|(max_width, layout)| {
+                            let ok = w >= layout.width() as f64
+                                && max_width.map_or(true, |m| m as f64 >= w);
+                            ok.then_some(layout)
+                        })
+                    });
+                    if let Some(layout) = cached {
+                        draw_text_layout(scene, transform, layout, &rich.spans, rich.spoiler_style, &rich.default_color);
+                    } else {
+                        let text_layout = rich.layout(&mut self.font_cx, &mut self.layout_cx, Some(w));
+                        draw_text_layout(scene, transform, &text_layout, &rich.spans, rich.spoiler_style, &rich.default_color);
+                    }
                 }
                 Content::Image { image, clip } => {
                     let clip_shape = clip.as_ref()
