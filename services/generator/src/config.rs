@@ -2,7 +2,7 @@ use std::env;
 use crate::pipeline::batching;
 use crate::small_string::SmallString;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Config {
     pub nats_url: SmallString,
     pub queue_name: SmallString,
@@ -10,9 +10,9 @@ pub struct Config {
     pub templates_dir: SmallString,
     pub dpi: f32,
     pub metrics_addr: SmallString,
-    pub scene_workers: usize,
-    pub gpu_workers: usize,
-    pub encode_workers: usize,
+    pub scene_workers: Option<usize>,
+    pub gpu_workers: Option<usize>,
+    pub encode_workers: Option<usize>,
     pub publish_conns: usize,
     pub batch_max: usize,
     pub batch_initial: usize,
@@ -47,12 +47,17 @@ impl Config {
                 .filter(|&n| n > 0)
                 .unwrap_or(default)
         };
-        let scene_workers = parse_usize("SCENE_WORKERS", 2);
-        let gpu_workers = env::var("GPU_WORKERS")
-            .ok()
-            .and_then(|p| p.parse::<usize>().ok())
-            .unwrap_or(0);
-        let encode_workers = parse_usize("ENCODE_WORKERS", 3);
+        let parse_opt_usize = |name: &str| -> Option<usize> {
+            env::var(name)
+                .ok()
+                .and_then(|p| p.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+        };
+
+        let scene_workers = parse_opt_usize("SCENE_WORKERS");
+        let gpu_workers = parse_opt_usize("GPU_WORKERS");
+        let encode_workers = parse_opt_usize("ENCODE_WORKERS");
+
         let publish_conns = parse_usize("PUBLISH_CONNS", 2);
         let batch_max = parse_usize("BATCH_MAX", batching::DEFAULT_MAX_BATCH_FACTOR);
         // Start maximal: on an idle queue a large factor only drains what is

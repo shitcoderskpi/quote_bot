@@ -170,11 +170,11 @@ pub fn resolve(cfg: &Arc<Config>) -> Resolution {
     })
 }
 
-fn static_workers(cfg: &Config, adapter_count: usize) -> Workers {
+fn static_workers(cfg: &Config, adapters: usize) -> Workers {
     Workers {
-        scene: cfg.scene_workers,
-        gpu: if cfg.gpu_workers == 0 { adapter_count.max(1) } else { cfg.gpu_workers },
-        encode: cfg.encode_workers,
+        scene: cfg.scene_workers.unwrap_or(2),
+        gpu: cfg.gpu_workers.unwrap_or_else(|| adapters.max(1)),
+        encode: cfg.encode_workers.unwrap_or(3),
     }
 }
 
@@ -976,12 +976,18 @@ fn climb_axis(
     }
 }
 
-fn start_config(hw: &Hardware, adapters: usize) -> Workers {
+fn start_config(cfg: &Config, hw: &Hardware, adapters: usize) -> Workers {
     let physical = hw.effective_cores().1 as f64;
     Workers {
-        scene: ((physical * 0.25).round() as usize).max(1),
-        gpu: adapters.max(1),
-        encode: ((physical * 0.5).round() as usize).max(1),
+        scene: cfg
+            .scene_workers
+            .unwrap_or_else(|| ((physical * 0.2).round() as usize).max(1)),
+        gpu: cfg
+            .gpu_workers
+            .unwrap_or_else(|| adapters.max(1)),
+        encode: cfg
+            .encode_workers
+            .unwrap_or_else(|| ((physical * 0.8).round() as usize).max(1)),
     }
 }
 
@@ -1001,7 +1007,7 @@ fn run_calibration(
 ) -> Result<Resolution, SmallString> {
     let payloads = synthetic_payloads();
     let limits = Limits::from_hardware(hw, adapters);
-    let start = limits.clamp(warm_start.unwrap_or_else(|| start_config(hw, adapters)));
+    let start = limits.clamp(warm_start.unwrap_or_else(|| start_config(cfg, hw, adapters)));
     let began = Instant::now();
     let hard_deadline = began + CALIBRATION_BUDGET;
     let (logical, physical) = hw.effective_cores();
@@ -1017,8 +1023,6 @@ fn run_calibration(
         if warm_start.is_some() { ", resuming an unfinished sweep" } else { "" },
     );
 
-    // One probe. Tracks the slowest probe so the confirmation phase can be
-    // reserved out of the budget.
     let slowest_probe = std::cell::Cell::new(Duration::ZERO);
     let sample = |w: &Workers| -> Option<Sample> {
         let t0 = Instant::now();
@@ -1041,7 +1045,6 @@ fn run_calibration(
             }
         }
     };
-    // Median of up to `n` probes, plus the relative spread between them.
     let sample_median = |w: &Workers, n: usize| -> Option<(Sample, f64)> {
         let mut taken = Vec::with_capacity(n);
         for i in 0..n {
@@ -1056,7 +1059,7 @@ fn run_calibration(
     let (base, spread) = sample_median(&start, BASELINE_SAMPLES).ok_or("baseline measurement failed")?;
     let improve = improve_threshold(spread);
     info!(
-        "Baseline {:.1} msg/s, run-to-run spread {:.1}%: a candidate must gain {:.1}% to be accepted",
+        "Baseline {0} msg/s, run-to-run spread {1}%: a candidate must gain {2}% to be accepted",
         base.mps,
         spread * 100.0,
         (improve - 1.0) * 100.0,
@@ -1370,7 +1373,7 @@ mod tests {
         assert_eq!(l.core_budget, 8);
         assert_eq!(l.scene, (1, 2));
         assert_eq!(l.encode, (1, 4));
-        let s = start_config(&h, 1);
+        let s = start_config(&Config::default(), &h, 1);
         assert!(l.in_range(&l.clamp(s)));
     }
 

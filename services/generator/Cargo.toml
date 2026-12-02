@@ -44,9 +44,8 @@ name = "hotpath"
 harness = false
 
 [profile.release]
-debug = "full"
-strip = false
-lto = false
+strip = true
+lto = true
 codegen-units = 16
 
 [build-dependencies]
