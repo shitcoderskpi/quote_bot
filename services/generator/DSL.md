@@ -1,25 +1,64 @@
 # Template DSL Reference
 
-[Scheme](https://www.scheme.org/) template files build a node tree using registered Rust functions, using
-[Steel](https://github.com/mattwparas/steel) embedded interpreter. The template's last expression must evaluate to a `node`.
+Templates are full [Scheme](https://www.scheme.org/) programs, run by the embedded
+[Steel](https://github.com/mattwparas/steel) interpreter. The template's last expression must
+evaluate to a `node`, which becomes the rendered layout tree.
+
+> [!TIP]
+> Because templates are real Scheme, you can `(define)` your own helper functions and use
+> conditionals and list operations freely. The functions below are just the registered
+> building blocks - everything Scheme gives you is available.
+
+Each section below corresponds to a module in `src/templater/functions/`:
+[units](src/templater/functions/units.rs), [colors](src/templater/functions/colors.rs),
+[paints](src/templater/functions/paints.rs), [shapes](src/templater/functions/shapes.rs),
+[nodes](src/templater/functions/nodes.rs), [style](src/templater/functions/style.rs),
+[text](src/templater/functions/text.rs).
 
 ---
 
-## Payload Access
+## Payload
 
-To get access to data that is passed to the script use this:
+The quote data is available as the `payload` hash. Access a key with:
+
 ```scheme
-(get-payload 'key default value)
+(get-payload 'key default-value)
 ```
 
+Missing keys evaluate to the given default instead of raising an error.
+
+### Top-level keys
+
+| Key        | Type           | Description                                         |
+|------------|----------------|-----------------------------------------------------|
+| `messages` | list of hashes | The quoted messages, in order                       |
+| `theme`    | string         | Requested theme name (the file stem, e.g. `"dark"`) |
+
+### Per-message keys
+
+| Key                   | Type   | Description                                                                        |
+|-----------------------|--------|------------------------------------------------------------------------------------|
+| `username`            | string | Author's display name                                                              |
+| `user_status`         | string | Author's status; **absent if the user has none**                                   |
+| `user_role`           | string | Author's role (`"member"`, `"administrator"`, `"creator"`, ...); **may be absent** |
+| `content`             | string | Message text                                                                       |
+| `entities`            | list   | Telegram rich-text entities for `content`; may be empty                            |
+| `image`               | string | Avatar photo, JPEG; **absent when the user has no photo**                          |
+| `avatar_initials`     | string | Initials derived from `username` (up to two, upper-case)                           |
+| `avatar_color_top`    | string | Avatar gradient top color (hex, derived from the peer color index)                 |
+| `avatar_color_bottom` | string | Avatar gradient bottom color (hex)                                                 |
+| `name_color`          | string | Username color (hex)                                                               |
+| `group_start`         | bool   | `#t` on the first message of a group from one sender                               |
+| `group_end`           | bool   | `#t` on the last message of a group from one sender                                |
+
 ---
 
-## Units / Dimensions
+## Units
 
 | Call            | Description                                 |
 |-----------------|---------------------------------------------|
 | `(px N)`        | Pixels                                      |
-| `(pt N)`        | Points                                      |
+| `(pt N)`        | Points (1pt = 1.333px)                      |
 | `(pct N)`       | Percentage                                  |
 | `(min-content)` | Minimum intrinsic size                      |
 | `(max-content)` | Maximum intrinsic size                      |
@@ -31,11 +70,11 @@ To get access to data that is passed to the script use this:
 
 ## Colors
 
-| Call             | Example              | Description                                  |
-|------------------|----------------------|----------------------------------------------|
-| `(hex S)`        | `(hex "#FF0000")`    | Hex string `#RGB`, `#RRGGBB`, or `#RRGGBBAA` |
-| `(rgb R G B)`    | `(rgb 255 0 0)`      | RGB, each 0–255                              |
-| `(rgba R G B A)` | `(rgba 255 0 0 128)` | RGBA, each 0–255                             |
+| Call             | Example              | Description                                                               |
+|------------------|----------------------|---------------------------------------------------------------------------|
+| `(hex S)`        | `(hex "#FF0000")`    | Hex string `#RGB`, `#RGBA`, `#RRGGBB` or `#RRGGBBAA`, with or without `#` |
+| `(rgb R G B)`    | `(rgb 255 0 0)`      | RGB, each 0–255                                                           |
+| `(rgba R G B A)` | `(rgba 255 0 0 128)` | RGBA, each 0–255                                                          |
 
 ---
 
@@ -44,17 +83,18 @@ To get access to data that is passed to the script use this:
 | Call                                    | Example                                                                                | Description                                   |
 |-----------------------------------------|----------------------------------------------------------------------------------------|-----------------------------------------------|
 | `(solid COLOR)`                         | `(solid (hex "#FFF"))`                                                                 | Solid fill.                                   |
-| `(linear-gradient COLOR COLOR)`         | `(linear-gradient (hex "#fff") (hex "#000"))`                                          | Simple top to bottom gradient.                |
-| `(linear-gradient ANGLE STOP STOP ...)` | `(linear-gradient (angle 0) (stop 0 (hex "#fff")) (stop 100 (hex "#000")))`            | Rich gradient with custom angle and stops     |
-| `(radial-gradient STOP STOP ...)`       | `(radial-gradient (stop 0 (hex "#fff")) (stop 100 (hex "#000")))`                      | Radial gradient from center to edge.          |
+| `(linear-gradient COLOR COLOR)`         | `(linear-gradient (hex "#fff") (hex "#000"))`                                          | Simple top-to-bottom gradient.                |
+| `(linear-gradient ANGLE STOP STOP ...)` | `(linear-gradient (angle 0) (stop 0 (hex "#fff")) (stop 100 (hex "#000")))`            | Gradient with custom angle and stops          |
+| `(radial-gradient COLOR COLOR)`         | `(radial-gradient (hex "#fff") (hex "#000"))`                                          | Radial gradient from center to edge.          |
+| `(radial-gradient STOP STOP ...)`       | `(radial-gradient (stop 0 (hex "#fff")) (stop 100 (hex "#000")))`                      | Radial gradient with custom stops             |
 | `(sweep-gradient ANGLE ANGLE STOP ...)` | `(sweep-gradient (angle 0) (angle 360) (stop 0 (hex "#fff")) (stop 100 (hex "#000")))` | Sweep gradient from start angle to end angle. |
 
 ### Rich gradient helpers
 
-| Call               | Description                |
-|--------------------|----------------------------|
-| `(angle DEG)`      | Gradient angle in degrees. |
-| `(stop PCT COLOR)` | Gradient color stop.       |
+| Call               | Description                                                                                    |
+|--------------------|------------------------------------------------------------------------------------------------|
+| `(angle DEG)`      | Gradient angle in degrees. CSS semantics: `0` points up, `90` points right, `180` points down. |
+| `(stop PCT COLOR)` | Gradient color stop at percentage `0`–`100`.                                                   |
 
 **Example:**
 ```scheme
@@ -68,13 +108,18 @@ To get access to data that is passed to the script use this:
 
 ## Shapes
 
-| Call                         | Description                           |
-|------------------------------|---------------------------------------|
-| `(circle)`                   | Circle (inscribed in the node's box)  |
-| `(rect)`                     | Rectangle with sharp corners          |
-| `(rounded-rect DIM)`         | Rectangle with uniform corner radius. |
-| `(rounded-rect TL TR BR BL)` | Per-corner radii.                     |
-| `(svg-path STR)`             | Arbitrary SVG path data.              |
+| Call                         | Description                                        |
+|------------------------------|----------------------------------------------------|
+| `(circle)`                   | Circle (inscribed in the node's box)               |
+| `(circle DIM)`               | Circle with explicit diameter                      |
+| `(circle DIM DIM)`           | Ellipse with explicit width and height             |
+| `(rect)`                     | Rectangle with sharp corners                       |
+| `(rounded-rect DIM)`         | Rectangle with uniform corner radius.              |
+| `(rounded-rect TL TR BR BL)` | Per-corner radii.                                  |
+| `(svg-path STR)`             | Arbitrary SVG path data.                           |
+
+All forms without a size are laid out by the node's box; explicit sizes set the
+clip/layout dimensions when used as an image clip shape.
 
 ---
 
@@ -92,22 +137,12 @@ Creates a layout node. First arg can be a `style`; remaining args are child node
 
 Children that evaluate to `void` or `'()` are silently skipped.
 
-A `node` with no explicit `style` uses default flex layout.
+A `node` with no explicit `style` uses default flex layout. A single non-group child is
+unwrapped, so `(node (style ...) (shape ...))` is a styled shape node, not a group around it.
 
 ---
 
-### image
-
-Creates an image node from a base64 encoded string (only!). Optionally specify a clip shape. Clip shape can also 
-accept dimensions.
-
-```scheme
-(image (get-payload 'image "") (circle))
-```
-
----
-
-### text
+### `(text CONTENT [MODS...])`
 
 Creates a text node. First arg is the string content; remaining args are text modifiers.
 
@@ -122,28 +157,32 @@ Creates a text node. First arg is the string content; remaining args are text mo
 
 #### Text modifiers
 
-| Call                  | Description                                                |
-|-----------------------|------------------------------------------------------------|
-| `(size (unit))`       | Font size                                                  |
-| `(color COLOR)`       | Text color                                                 |
-| `(family STR)`        | Font family name. `"sans-serif"`, `"Inter"`, etc.          |
-| `(weight N)`          | Font weight                                                |
-| `(italic)`            | Sets italic font style                                     |
-| `(underline)`         | Adds an underline                                          |
-| `(strikethrough)`     | Adds a strikethrough                                       |
-| `(link-color C)`      | Sets color for links                                       |
-| `(code-color C)`      | Sets font family for inline code                           |
-| `(code-family S)`     | Sets font family for inline code                           |
-| `(line-height N)`     | Sets relative line height                                  |
-| `(wrap BOOL)`         | Sets whether text should wrap (`#t` or `#f`)               |
-| `(overflow-wrap SYM)` | `'normal`, `'anywhere`, `'break-word`                      |
-| `(align SYM)`         | `'start`, `'center`, `'end`, `'justify`                    |
-| `(spoiler SYM)`       | `'none`, `'tg-masked`, `'tg-overlay`, `'redacted`, `'fade` |
+| Call                  | Description                                                                |
+|-----------------------|----------------------------------------------------------------------------|
+| `(size (unit))`       | Font size                                                                  |
+| `(color C)`           | Text color, or any paint                                                   |
+| `(family STR)`        | Font family name. `"sans-serif"`, `"Inter"`, etc.                          |
+| `(weight N)`          | Font weight                                                                |
+| `(italic)`            | Sets italic font style                                                     |
+| `(underline)`         | Adds an underline                                                          |
+| `(strikethrough)`     | Adds a strikethrough                                                       |
+| `(link-color C)`      | Sets color for links                                                       |
+| `(code-color C)`      | Sets the color of inline code / pre text                                   |
+| `(code-family S)`     | Sets font family for inline code                                           |
+| `(line-height N)`     | Sets relative line height                                                  |
+| `(wrap BOOL)`         | Sets whether text should wrap (`#t` or `#f`)                               |
+| `(overflow-wrap SYM)` | `'normal`, `'anywhere`, `'break-word`                                      |
+| `(align SYM)`         | `'start`, `'center`, `'end`, `'justify`                                    |
+| `(spoiler SYM)`       | Spoiler style: `'none`, `'tg-masked`, `'tg-overlay`, `'redacted`, `'faded` |
+
+Weight aliases: `(thin)` 100, `(extra-light)` 200, `(light)` 300, `(regular)` 400,
+`(medium)` 500, `(semi-bold)` 600, `(bold)` 700, `(extra-bold)` 800, `(black)` 900.
 
 ### Apply Telegram richtext entities to a text
-You can say the engine that this text field is the one getting Telegram entities using keyword parameter AFTER the content string:
+Tell the engine that this text field is the one getting Telegram entities, using a keyword
+parameter after the content string:
 ```scheme
-(text "Hello world" #:entities g-entities
+(text "Hello world" #:entities (get-payload 'entities '())
   (size 15)
   (color (hex "#000"))
   (family "Inter")
@@ -152,11 +191,13 @@ You can say the engine that this text field is the one getting Telegram entities
 ```
 
 > [!NOTE]
-> `g-entities` is a list of Telegram richtext entities that's passed to the script as input data. Default is `#f`.
+> Entity types are applied automatically: bold/italic/underline/strikethrough/spoiler get their
+> styles, `code`/`pre` get `(code-family)` and `(code-color)`, link-like entities get
+> `(link-color)` and an underline. Unknown entity types are ignored.
 
 ---
 
-### shape
+### `(shape KIND [MODS...])`
 
 Creates a shape node with optional fill and stroke.
 
@@ -170,10 +211,23 @@ Creates a shape node with optional fill and stroke.
 
 #### Fill & stroke wrappers
 
-| Call                   | Description                        |
-|------------------------|------------------------------------|
-| `(fill PAINT)`         | Fill paint for the shape           |
-| `(stroke PAINT WIDTH)` | Stroke paint + width for the shape |
+| Call                   | Description                                                                                                   |
+|------------------------|---------------------------------------------------------------------------------------------------------------|
+| `(fill PAINT)`         | Fill paint for the shape                                                                                      |
+| `(stroke PAINT WIDTH)` | Stroke paint + width for the shape. Only solid paints produce a colored stroke; gradients fall back to black. |
+
+---
+
+### `(image DATA [CLIP])`
+
+Creates an image node from a JPEG image (only!). Optionally specify a clip shape.
+A clip shape with explicit dimensions also sizes the node.
+
+```scheme
+(image (get-payload 'image "") (circle))
+```
+
+An empty or absent image produces an empty node, so a template can use it unconditionally.
 
 ---
 
@@ -189,8 +243,6 @@ Creates a style from one or more style modifiers, applied left-to-right.
   (gap (px 6)))
 ```
 
----
-
 ### Property Functions
 
 These accept a value argument and return a style modifier. Use inside `(style ...)`.
@@ -200,7 +252,7 @@ These accept a value argument and return a style modifier. Use inside `(style ..
 | Call                    | Values                                                                     | Description          |
 |-------------------------|----------------------------------------------------------------------------|----------------------|
 | `(direction SYM)`       | `'row` `'column` `'row-reverse` `'column-reverse`                          | Flex direction       |
-| `(align-items SYM)`     | `'start` `'end` `'center` `'stretch` `'baseline`                           | Cross-axis alignment |
+| `(align-items SYM)`     | `'start` `'end` `'center` `'stretch` `'baseline` (flex- forms accepted)    | Cross-axis alignment |
 | `(justify-content SYM)` | `'start` `'end` `'center` `'space-between` `'space-around` `'space-evenly` | Main-axis alignment  |
 | `(display SYM)`         | `'flex` `'none`                                                            | Display mode         |
 | `(position SYM)`        | `'absolute` `'relative`                                                    | Position type        |
@@ -218,15 +270,17 @@ These accept a value argument and return a style modifier. Use inside `(style ..
 
 #### Spacing
 
-| Call                     | Args        | Description                   |
-|--------------------------|-------------|-------------------------------|
-| `(padding DIM)`          | 1 dim       | Uniform padding (all 4 sides) |
-| `(padding-xy DIM DIM)`   | horiz, vert | Horizontal + vertical padding |
-| `(padding T R B L)`      | 4 dims      | Top, Right, Bottom, Left      |
-| `(margin DIM)`           | 1 dim       | Uniform margin                |
-| `(margin-right DIM)`     | 1 dim       | Right margin only             |
-| `(margin-bottom DIM)`    | 1 dim       | Bottom margin only            |
-| `(gap DIM)`              | 1 dim       | Uniform gap between children  |
+| Call                   | Args        | Description                   |
+|------------------------|-------------|-------------------------------|
+| `(padding DIM)`        | 1 dim       | Uniform padding (all 4 sides) |
+| `(padding T R B L)`    | 4 dims      | Top, Right, Bottom, Left      |
+| `(padding-xy DIM DIM)` | horiz, vert | Horizontal + vertical padding |
+| `(margin DIM)`         | 1 dim       | Uniform margin                |
+| `(margin-top DIM)`     | 1 dim       | Top margin only               |
+| `(margin-right DIM)`   | 1 dim       | Right margin only             |
+| `(margin-bottom DIM)`  | 1 dim       | Bottom margin only            |
+| `(margin-left DIM)`    | 1 dim       | Left margin only              |
+| `(gap DIM)`            | 1 dim       | Uniform gap between children  |
 
 #### Position Insets
 
@@ -245,8 +299,6 @@ These accept a value argument and return a style modifier. Use inside `(style ..
 | `(opacity N)` | 0.0–1.0 | Node opacity |
 | `(rotate N)`  | degrees | Rotation     |
 
----
-
 ### Convenience Aliases
 
 Zero-argument shorthands for common style modifiers. Use interchangeably with the property functions.
@@ -264,15 +316,14 @@ Zero-argument shorthands for common style modifiers. Use interchangeably with th
 | `(hidden)`          | `(display 'none)`                  |
 | `(absolute)`        | `(position 'absolute)`             |
 | `(relative)`        | `(position 'relative)`             |
-| `(thin)`            | `(weight 100)`                     |
-| `(extra-light)`     | `(weight 200)`                     |
-| `(light)`           | `(weight 300)`                     |
-| `(regular)`         | `(weight 400)`                     |
-| `(medium)`          | `(weight 500)`                     |
-| `(semi-bold)`       | `(weight 600)`                     |
-| `(bold)`            | `(weight 700)`                     |
-| `(extra-bold)`      | `(weight 800)`                     |
-| `(black)`           | `(weight 900)`                     |
+
+---
+
+## Misc
+
+| Call                     | Description                                            |
+|--------------------------|--------------------------------------------------------|
+| `(string-byte-length S)` | Byte length of a string (not character count).         |
 
 ---
 
