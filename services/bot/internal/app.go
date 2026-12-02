@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -104,6 +105,10 @@ func Run() {
 	if err != nil {
 		log.Fatalf("failed to create bot: %v", err)
 	}
+
+	resultCtx, stopResults := context.WithCancel(context.Background())
+	defer stopResults()
+	go consumeResults(resultCtx, queue, b, requestMetadata)
 
 	updater := ext.NewUpdater(newDispatcher(queue), nil)
 	if err := updater.StartPolling(b, &ext.PollingOpts{

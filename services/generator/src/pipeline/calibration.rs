@@ -230,7 +230,7 @@ fn effective_cores(host_logical: usize, host_physical: usize, quota: usize) -> (
 
 #[derive(Debug, Default, PartialEq)]
 struct CpuInfo {
-    model: Option<String>,
+    model: Option<SmallString>,
     logical: usize,
     /// Distinct (package, core) pairs; `None` when the file has no topology.
     physical: Option<usize>,
@@ -242,26 +242,26 @@ struct CpuInfo {
 fn parse_cpuinfo(raw: &str) -> CpuInfo {
     let mut info = CpuInfo::default();
     let (mut implementer, mut part) = (None, None);
-    let mut cores = HashSet::new();
+    let mut cores: HashSet<(String, SmallString)> = HashSet::new();
     let mut package = String::new();
     for line in raw.lines() {
         let Some((key, val)) = line.split_once(':') else { continue };
         let val = val.trim();
         match key.trim() {
             "processor" => info.logical += 1,
-            "model name" if info.model.is_none() => info.model = Some(val.to_owned()),
-            "CPU implementer" if implementer.is_none() => implementer = Some(val.to_owned()),
-            "CPU part" if part.is_none() => part = Some(val.to_owned()),
-            "physical id" => package = val.to_owned(),
+            "model name" if info.model.is_none() => info.model = Some(val.into()),
+            "CPU implementer" if implementer.is_none() => implementer = Some(val),
+            "CPU part" if part.is_none() => part = Some(val),
+            "physical id" => package = val.into(),
             "core id" => {
-                cores.insert((package.clone(), val.to_owned()));
+                cores.insert((package.clone(), val.into()));
             }
             _ => {}
         }
     }
     if info.model.is_none() {
         if let (Some(i), Some(p)) = (implementer, part) {
-            info.model = Some(format!("{}-implementer-{i}-part-{p}", std::env::consts::ARCH));
+            info.model = Some(format!("{}-implementer-{i}-part-{p}", std::env::consts::ARCH).into());
         }
     }
     info.physical = (!cores.is_empty()).then_some(cores.len());
@@ -307,14 +307,13 @@ fn detect_cpu() -> Result<(SmallString, usize, usize), SmallString> {
         .clamp(1, logical);
     let model = info
         .model
-        .unwrap_or_else(|| format!("{}-unknown", std::env::consts::ARCH));
+        .unwrap_or_else(|| format!("{}-unknown", std::env::consts::ARCH).into());
     Ok((SmallString::from(model), logical, physical))
 }
 
 impl Hardware {
     fn detect(adapters: &[wgpu::Adapter]) -> Result<Self, SmallString> {
         let (cpu_model, cores_logical, cores_physical) = detect_cpu()?;
-        // Honors cgroup CPU quotas and affinity masks (std, Linux, since Rust 1.64).
         let cpu_quota = std::thread::available_parallelism().map_or(cores_logical, |n| n.get());
         let gpus = adapters
             .iter()
@@ -352,6 +351,7 @@ fn fingerprint_matches(hw: &Hardware, cache: &CacheContents) -> bool {
         && usize_field("cores_logical") == Some(hw.cores_logical)
         && usize_field("cores_physical") == Some(hw.cores_physical)
         && usize_field("cpu_quota") == Some(hw.cpu_quota)
+        && usize_field("search_revision") == Some(SEARCH_REVISION as usize)
         && hw.gpus.iter().enumerate().all(|(i, (name, driver))| {
         f.get(&format!("gpu_{i}")).map(String::as_str) == Some(format!("{name} | {driver}").as_str())
     })
@@ -420,6 +420,7 @@ fn write_cache(
         format!("cores_logical = {}", hw.cores_logical),
         format!("cores_physical = {}", hw.cores_physical),
         format!("cpu_quota = {}", hw.cpu_quota),
+        format!("search_revision = {}", SEARCH_REVISION),
     ];
     lines.extend(
         hw.gpus
@@ -499,7 +500,6 @@ fn synthetic_payloads() -> Vec<Bytes> {
         entities: Vec<proto::quote::Entity>,
     ) -> proto::quote::QuoteMessage {
         proto::quote::QuoteMessage {
-            message_id: 42,
             author: Some(author(username, color_index, sender_index)),
             content: content.to_owned(),
             entities,
@@ -508,7 +508,7 @@ fn synthetic_payloads() -> Vec<Bytes> {
     }
     fn request(messages: Vec<proto::quote::QuoteMessage>) -> proto::quote::QuoteRequest {
         proto::quote::QuoteRequest {
-            chat_id: 123456789,
+            req_id: "UUIDV7".to_string(),
             theme: "light".to_owned(),
             dpi: None,
             messages,
@@ -578,8 +578,10 @@ fn measure_pipeline(
     let (pixel_recycle_tx, pixel_recycle_rx) = crossbeam_channel::unbounded::<BytesMut>();
     let (scene_recycle_tx, scene_recycle_rx) = crossbeam_channel::bounded::<vello::Scene>(16);
     // Worker-count calibration must be reproducible, so batching stays
-    // pinned at its initial factor while probes run.
-    let batches = Arc::new(BatchControl::new(cfg.batch_max, cfg.batch_initial));
+    // pinned while probes run. Pinned to one event per worker: the sweep
+    // measures how many workers the pipeline can feed, which a large batch
+    // factor would hide by letting a single worker drain the queue.
+    let batches = Arc::new(BatchControl::new(cfg.batch_max, 1));
 
     let render_ctx = RenderContext::new_configured(
         workers.gpu,
@@ -697,13 +699,12 @@ struct Limits {
 
 impl Limits {
     fn from_hardware(hw: &Hardware, adapters: usize) -> Self {
-        // Size against what this process may use, not what the host has.
         let (logical, physical) = hw.effective_cores();
         let physical = physical as f64;
         Self {
-            scene: (1, ((physical * 0.4).ceil() as usize).max(1)),
-            gpu: (1, adapters.max(1) * 2),
-            encode: (1, ((physical * 0.75).ceil() as usize).max(2)),
+            scene: (1, ((physical * 0.5).ceil() as usize).max(1)),
+            gpu: (1, adapters.max(1) * 4),
+            encode: (1, (physical.ceil() as usize).max(2)),
             core_budget: logical.max(2),
         }
     }
@@ -752,7 +753,6 @@ impl ProbePlan {
         Self {
             warmup: WARMUP_JOBS.max(WARMUP_PER_WORKER * n),
             measured: MEASURED_JOBS.max(MEASURED_PER_WORKER * n).min(MEASURED_JOBS_MAX),
-            // Jobs in flight at once: one per worker, plus both channel buffers.
             tail: n + w.gpu + 6,
         }
     }
@@ -832,7 +832,7 @@ fn improve_threshold(spread: f64) -> f64 {
 }
 
 /// Remembers every measured config so the search never pays for one twice
-/// (neighbour re-checks, repeated passes). Failures are remembered too.
+/// (neighbor re-checks, repeated passes). Failures are remembered too.
 struct MemoProbe<F> {
     inner: F,
     seen: HashMap<Workers, Option<f64>>,
@@ -882,6 +882,12 @@ struct Cursor {
 /// always reached before the deadline, and it often decides whether extra CPU
 /// workers can help at all.
 const AXIS_ORDER: [Axis; 3] = [Axis::Gpu, Axis::Encode, Axis::Scene];
+
+/// Revision of the search space (worker-count caps in `Limits`) and the
+/// measured pipeline itself. Bumped when either changes so caches calibrated
+/// under the old regime are invalidated instead of winning forever against
+/// a wider sweep or a different GPU stage. 3: pipelined GPU readback.
+const SEARCH_REVISION: u32 = 3;
 
 fn descend(
     start: Workers,
@@ -1343,8 +1349,6 @@ mod tests {
         }
     }
 
-    // ---- topology and containers ----
-
     #[test]
     fn effective_cores_follow_the_quota() {
         assert_eq!(effective_cores(16, 8, 16), (16, 8));
@@ -1365,7 +1369,7 @@ mod tests {
         let l = Limits::from_hardware(&h, 1);
         assert_eq!(l.core_budget, 8);
         assert_eq!(l.scene, (1, 2));
-        assert_eq!(l.encode, (1, 3));
+        assert_eq!(l.encode, (1, 4));
         let s = start_config(&h, 1);
         assert!(l.in_range(&l.clamp(s)));
     }
@@ -1417,8 +1421,6 @@ mod tests {
         assert!(!model.is_empty());
         assert!(logical >= 1 && (1..=logical).contains(&physical));
     }
-
-    // ---- probe sizing and budget ----
 
     #[test]
     fn probe_plan_keeps_old_sizes_on_small_hosts_and_scales_up() {
@@ -1475,8 +1477,6 @@ mod tests {
         assert_eq!(memo.measure(&b), Some(7.0));
         assert_eq!(calls.get(), 1);
     }
-
-    // ---- the search ----
 
     #[test]
     fn descend_finds_unimodal_peak_on_encode() {

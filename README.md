@@ -96,7 +96,7 @@ All generator variables are optional; defaults in parentheses.
 | `ENCODE_WORKERS`   | Static encode worker default (`3`); calibration overrides it when enabled.                      |
 | `PUBLISH_CONNS`    | Publisher threads / NATS connections (`2`). Independent of worker calibration.                  |
 | `BATCH_MAX`        | Maximum events a stage may pull per batch (`64`).                                               |
-| `BATCH_INITIAL`    | Starting batching factor (`1`); the controller adapts it from throughput and latency.           |
+| `BATCH_INITIAL`    | Starting batching factor (`BATCH_MAX`). Starts maximal — an idle queue is drained just as fast, while a cold start avoids the per-event overhead of factor 1 — and the controller probes down from there. |
 | `CALIBRATION_FILE` | Path of the calibration cache. Unset = calibration disabled and the static defaults above win.  |
 
 ### Worker-count calibration

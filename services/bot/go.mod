@@ -4,6 +4,7 @@ go 1.27.0
 
 require (
 	github.com/PaulSonOfLars/gotgbot/v2 v2.0.0-rc.36
+	github.com/google/uuid v1.6.0
 	github.com/klauspost/compress v1.20.0
 	github.com/nats-io/nats.go v1.53.1
 	google.golang.org/protobuf v1.36.12

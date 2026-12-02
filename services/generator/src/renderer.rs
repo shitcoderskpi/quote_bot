@@ -1,6 +1,7 @@
 use crate::pipeline::batching::{recv_batch, BatchControl, Stage};
 use crate::pipeline::metrics::{record_batch, record_stage};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 use prost::bytes::BytesMut;
@@ -10,6 +11,10 @@ use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene}
 
 const READBACK_POOL_MAX: usize = 4;
 const PIXEL_POOL_MAX: usize = 16;
+/// Frames one GPU worker keeps submitted at a time. The GPU renders frame
+/// N+1 while the CPU maps and copies frame N, so the device stays busy for
+/// the whole readback round trip instead of idling through it.
+const MAX_IN_FLIGHT: usize = 3;
 
 type MapResult = Result<(), wgpu::BufferAsyncError>;
 
@@ -19,15 +24,15 @@ pub struct SceneTask {
     pub scene: Scene,
     pub width: u32,
     pub height: u32,
-    pub message_id: i64,
-    pub chat_id: i64,
+    pub req_id: String,
     pub job_start: Instant,
 }
 
 impl SceneTask {
-    /// Convenience constructor for tests, benches and golden runs.
+    /// Convenience constructor for tests, benches and golden runs. The request
+    /// id is empty because those callers do not publish a `ResultImage`.
     pub fn new(scene: Scene, width: u32, height: u32) -> Self {
-        Self { scene, width, height, message_id: 0, chat_id: 0, job_start: Instant::now() }
+        Self { scene, width, height, req_id: String::new(), job_start: Instant::now() }
     }
 }
 
@@ -37,8 +42,7 @@ pub struct RenderedJob {
     pub width: u32,
     pub height: u32,
     pub frame: Result<BytesMut, String>,
-    pub message_id: i64,
-    pub chat_id: i64,
+    pub req_id: String,
     pub job_start: Instant,
 }
 
@@ -50,13 +54,23 @@ struct Target {
     buffer: wgpu::Buffer,
 }
 
+/// A frame submitted to the GPU but not yet read back. Owned by the worker's
+/// in-flight queue between [`GpuContext::submit`] and [`GpuContext::complete`].
+struct InFlight {
+    target: Target,
+    width: u32,
+    height: u32,
+    padded: u32,
+    pixels: BytesMut,
+    map_rx: Receiver<MapResult>,
+    submission: wgpu::SubmissionIndex,
+}
+
 struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
     targets: Vec<Target>,
-    map_tx: Sender<MapResult>,
-    map_rx: Receiver<MapResult>,
 }
 
 /// Handle to the GPU stage: `gpu_workers` threads, worker `i` bound to adapter
@@ -152,32 +166,84 @@ impl RenderContext {
         let mut pixel_pool: SmallVec<[BytesMut; PIXEL_POOL_MAX]> = SmallVec::new();
         while let Some(batch) = recv_batch(&rx, batches.factor(Stage::Gpu)) {
             record_batch(Stage::Gpu.name(), batch.len());
-            for SceneTask { scene, width, height, message_id, chat_id, job_start } in batch {
-                if let Some(recycle) = &pixel_recycle {
-                    while let Ok(buf) = recycle.try_recv() {
-                        pixel_pool.push(buf);
+            let mut tasks: VecDeque<SceneTask> = batch.into();
+            // One worker submits up to `MAX_IN_FLIGHT` frames before waiting
+            // for the oldest, overlapping GPU rendering with CPU readback.
+            let mut in_flight: VecDeque<PendingFrame> = VecDeque::new();
+            loop {
+                while in_flight.len() < MAX_IN_FLIGHT {
+                    let Some(SceneTask { scene, width, height, req_id, job_start }) =
+                        tasks.pop_front()
+                    else {
+                        break;
+                    };
+                    if let Some(recycle) = &pixel_recycle {
+                        while let Ok(buf) = recycle.try_recv() {
+                            pixel_pool.push(buf);
+                        }
+                        pixel_pool.truncate(PIXEL_POOL_MAX);
                     }
-                    pixel_pool.truncate(PIXEL_POOL_MAX);
+                    let pixels =
+                        take_buffer(&mut pixel_pool, (width * 4) as usize * height as usize);
+
+                    let submitted = Instant::now();
+                    let outcome = ctx.submit(&scene, width, height, pixels);
+                    // The scene is fully consumed by `submit`; hand it back
+                    // to the scene pool while the GPU renders the frame.
+                    if let Some(scenes) = &scene_recycle {
+                        let _ = scenes.try_send(scene);
+                    }
+                    match outcome {
+                        Ok(flight) => {
+                            in_flight.push_back(PendingFrame {
+                                flight,
+                                width,
+                                height,
+                                req_id,
+                                job_start,
+                                submitted,
+                            });
+                        }
+                        Err(e) => {
+                            record_stage("gen_gpu", submitted);
+                            let job = RenderedJob {
+                                width,
+                                height,
+                                frame: Err(e),
+                                req_id,
+                                job_start,
+                            };
+                            if out.send(job).is_err() {
+                                return;
+                            }
+                        }
+                    }
                 }
-                let pixels = take_buffer(&mut pixel_pool, (width * 4) as usize * height as usize);
 
-                let t = Instant::now();
-                let frame = ctx.render_one(&scene, width, height, pixels);
-                record_stage("gen_gpu", t);
-
-                let sent = out.send(RenderedJob { width, height, frame, message_id, chat_id, job_start });
-
-                // Recycled regardless of render outcome; dropped when the pool is full.
-                if let Some(scenes) = &scene_recycle {
-                    let _ = scenes.try_send(scene);
-                }
-
-                if sent.is_err() {
+                let Some(pending) = in_flight.pop_front() else {
+                    break;
+                };
+                let PendingFrame { flight, width, height, req_id, job_start, submitted } = pending;
+                let frame = ctx.complete(flight);
+                record_stage("gen_gpu", submitted);
+                if out.send(RenderedJob { width, height, frame, req_id, job_start }).is_err()
+                {
                     return;
                 }
             }
         }
     }
+}
+
+/// A frame in a worker's in-flight queue: the GPU handle plus the job
+/// metadata needed to emit the `RenderedJob` once the pixels arrive.
+struct PendingFrame {
+    flight: InFlight,
+    width: u32,
+    height: u32,
+    req_id: String,
+    job_start: Instant,
+    submitted: Instant,
 }
 
 /// Takes a pooled buffer with enough capacity for `needed` bytes, or allocates one.
@@ -211,14 +277,11 @@ impl GpuContext {
             },
         )?;
 
-        let (map_tx, map_rx) = bounded(1);
         Ok(Self {
             device,
             queue,
             renderer,
             targets: Vec::with_capacity(READBACK_POOL_MAX),
-            map_tx,
-            map_rx,
         })
     }
 
@@ -246,13 +309,17 @@ impl GpuContext {
         Target { width, height, texture, view, buffer }
     }
 
-    fn render_one(
+    /// Validates the frame, renders the scene into a pooled texture and
+    /// submits the readback copy. Returns immediately - the GPU may still be
+    /// working when it does - so the caller can keep more frames in flight
+    /// and overlap rendering with readback.
+    fn submit(
         &mut self,
         scene: &Scene,
         width: u32,
         height: u32,
-        mut pixels: BytesMut,
-    ) -> Result<BytesMut, String> {
+        pixels: BytesMut,
+    ) -> Result<InFlight, String> {
         let limits = self.device.limits();
         let max_dim = limits.max_texture_dimension_2d;
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
@@ -293,18 +360,28 @@ impl GpuContext {
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        self.queue.submit(std::iter::once(encoder.finish()));
+        let submission = self.queue.submit(std::iter::once(encoder.finish()));
 
-        while self.map_rx.try_recv().is_ok() {}
-        let tx = self.map_tx.clone();
+        // One oneshot per frame, so any number of frames can have maps
+        // pending at once. The callback fires during `poll` in `complete`.
+        let (map_tx, map_rx) = bounded::<MapResult>(1);
         let slice = target.buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.try_send(r);
+            let _ = map_tx.send(r);
         });
+
+        Ok(InFlight { target, width, height, padded, pixels, map_rx, submission })
+    }
+
+    /// Waits for a submitted frame and copies its pixels out. The poll is
+    /// scoped to the frame's own submission index, so later frames in
+    /// flight (or other workers on the same adapter) never delay it.
+    fn complete(&mut self, flight: InFlight) -> Result<BytesMut, String> {
+        let InFlight { target, width, height, padded, mut pixels, map_rx, submission } = flight;
         self.device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
             .map_err(|e| format!("Failed to poll on render task: {e}"))?;
-        self.map_rx
+        map_rx
             .recv()
             .map_err(|_| "GPU map_async callback was not invoked".to_owned())?
             .map_err(|e| format!("GPU buffer map failed: {e}"))?;
@@ -314,6 +391,7 @@ impl GpuContext {
         pixels.clear();
         pixels.reserve(needed);
         {
+            let slice = target.buffer.slice(..);
             let mapped = slice
                 .get_mapped_range()
                 .map_err(|_| "get_mapped_range failed".to_owned())?;

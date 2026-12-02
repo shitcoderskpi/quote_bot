@@ -1,13 +1,12 @@
 import argparse
 import asyncio
-from enum import member
 import os
 import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
-from itertools import count
+import uuid
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 import nats
@@ -27,7 +26,16 @@ WEBP_MAGIC_TAG = b"WEBP"
 
 compressor = zstd.ZstdCompressor(level=9)
 decompressor = zstd.ZstdDecompressor()
-message_ids = count(1)
+
+
+def uuid7() -> str:
+    """UUIDv7: time-sortable, unique — the request id the generator echoes."""
+    ms = time.time_ns() // 1_000_000
+    b = bytearray(os.urandom(16))
+    b[0:6] = ms.to_bytes(6, "big")
+    b[6] = (b[6] & 0x0F) | 0x70
+    b[8] = (b[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(b)))
 
 
 class Colors:
@@ -54,7 +62,6 @@ class FakeMessage:
     user_role: Optional[str] = "member"
     entities: list = field(default_factory=list)
     image_bytes: Optional[bytes] = None
-    message_id: int = field(default_factory=lambda: next(message_ids))
 
     def __post_init__(self):
         units = len(self.content.encode("utf-16-le")) // 2
@@ -63,7 +70,7 @@ class FakeMessage:
                 raise ValueError(f"entity out of range: {ent} in {self.content!r}")
 
     def to_pb(self) -> "quote_pb2.QuoteMessage":
-        msg = quote_pb2.QuoteMessage(message_id=self.message_id, content=self.content)
+        msg = quote_pb2.QuoteMessage(content=self.content)
         author = msg.author
         author.sender_index = self.sender_index
         author.color_index = self.color_index
@@ -85,16 +92,16 @@ class FakeMessage:
 @dataclass
 class FakeQuote:
     messages: list[FakeMessage]
-    chat_id: int = 123456789
     theme: str = "light"
     dpi: Optional[int] = None
+    req_id: str = field(default_factory=uuid7)
 
-    @property
-    def message_id(self) -> int:
-        return self.messages[0].message_id
+    def with_fresh_id(self) -> "FakeQuote":
+        """Same quote, new request id — for load tests that must not dedup."""
+        return replace(self, req_id=uuid7())
 
     def to_protobuf_bytes(self) -> bytes:
-        req = quote_pb2.QuoteRequest(chat_id=self.chat_id, theme=self.theme)
+        req = quote_pb2.QuoteRequest(theme=self.theme, req_id=self.req_id)
         if self.dpi is not None:
             req.dpi = self.dpi
         req.messages.extend(m.to_pb() for m in self.messages)
@@ -104,10 +111,8 @@ class FakeQuote:
         return compressor.compress(self.to_protobuf_bytes())
 
 
-def solo(
-    chat_id: int = 123456789, theme: str = "light", dpi: Optional[int] = None, **kw
-) -> FakeQuote:
-    return FakeQuote([FakeMessage(**kw)], chat_id=chat_id, theme=theme, dpi=dpi)
+def solo(theme: str = "light", dpi: Optional[int] = None, **kw) -> FakeQuote:
+    return FakeQuote([FakeMessage(**kw)], theme=theme, dpi=dpi)
 
 
 def build_tests() -> dict[str, FakeQuote]:
@@ -123,7 +128,6 @@ def build_tests() -> dict[str, FakeQuote]:
             user_status="Premium",
             user_role="administrator",
             content="Testing dark theme rendering",
-            chat_id=111111111,
             theme="dark",
         ),
         "custom_dpi": solo(
@@ -306,7 +310,7 @@ def decode_result(raw: bytes) -> "quote_pb2.ResultImage":
     return result
 
 
-async def await_result(sub, message_id: int, deadline: float):
+async def await_result(sub, req_id: str, deadline: float):
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -316,7 +320,7 @@ async def await_result(sub, message_id: int, deadline: float):
             result = decode_result(raw)
         except Exception:
             return raw, None
-        if result.message_id == message_id:
+        if result.req_id == req_id:
             return raw, result
 
 
@@ -328,6 +332,7 @@ async def run_test(
     print(f"{'-' * 60}")
     print(f"  theme    : {msg.theme}")
     print(f"  dpi      : {msg.dpi or 'default'}")
+    print(f"  {paint(Colors.DIM, f'req_id   : {msg.req_id}')}")
     senders = len({m.sender_index for m in msg.messages})
     print(
         f"  messages : {len(msg.messages)} ({senders} sender{'s' if senders != 1 else ''})"
@@ -348,7 +353,7 @@ async def run_test(
     sub = await nc.subscribe(RESULTS_QUEUE)
     try:
         t0 = time.monotonic()
-        await js.publish(JOBS_QUEUE, compressed)
+        await js.publish(JOBS_QUEUE, compressed, headers={"Nats-Msg-Id": msg.req_id})
         print(f"  {paint(Colors.DIM, f'Pushed to : {JOBS_QUEUE}')}")
         print(
             f"  {paint(Colors.DIM, f'Waiting   : (timeout {timeout}s) ...')}",
@@ -357,7 +362,7 @@ async def run_test(
         )
 
         try:
-            raw, result = await await_result(sub, msg.message_id, t0 + timeout)
+            raw, result = await await_result(sub, msg.req_id, t0 + timeout)
         except NatsTimeout:
             print(f"\r  {paint(Colors.RED, f'TIMEOUT - no response in {timeout}s')}")
             return False
@@ -373,6 +378,10 @@ async def run_test(
         print(f"  {paint(Colors.RED, 'DECOMPRESS/PARSE FAILED')}")
         return False
 
+    if result.WhichOneof("outcome") == "error":
+        print(f"  {paint(Colors.RED, f'Generator returned error: {result.error}')}")
+        return False
+
     if not result.image:
         print(f"  {paint(Colors.RED, 'Missing image in response')}")
         return False
@@ -380,9 +389,9 @@ async def run_test(
     img = result.image
     ok = True
 
-    if result.chat_id != msg.chat_id:
+    if result.req_id != msg.req_id:
         print(
-            f"  {paint(Colors.RED, f'chat_id mismatch: expected {msg.chat_id}, got {result.chat_id}')}"
+            f"  {paint(Colors.RED, f'req_id mismatch: expected {msg.req_id}, got {result.req_id}')}"
         )
         ok = False
 
@@ -391,7 +400,7 @@ async def run_test(
         f"  {paint(Colors.DIM, f'Image     : {len(img)} bytes ({'WebP' if webp else 'unknown'})')}"
     )
     print(
-        f"  {paint(Colors.DIM, f'Header    : chat_id={result.chat_id} message_id={result.message_id}')}"
+        f"  {paint(Colors.DIM, f'Header    : req_id={result.req_id}')}"
     )
     print(f"  {paint(Colors.DIM, f'Roundtrip : {elapsed_ms:.0f} ms')}")
 
@@ -434,7 +443,7 @@ async def run_load_test(nc, js, total: int, idle_timeout: float) -> bool:
             done.set()
 
     sub = await nc.subscribe(RESULTS_QUEUE, cb=on_result)
-    job = solo(
+    base = solo(
         color_index=4,
         username="All Entities",
         content="b i u s code pre spoiler link mention emoji",
@@ -450,7 +459,13 @@ async def run_load_test(nc, js, total: int, idle_timeout: float) -> bool:
             {"type": "mention", "offset": 30, "length": 7},
             {"type": "custom_emoji", "offset": 38, "length": 5},
         ],
-    ).to_job()
+    )
+
+    async def send_one():
+        quote = base.with_fresh_id()
+        await js.publish(
+            JOBS_QUEUE, quote.to_job(), headers={"Nats-Msg-Id": quote.req_id}
+        )
 
     try:
         print(f"Publishing {total} jobs to '{JOBS_QUEUE}'...")
@@ -458,7 +473,7 @@ async def run_load_test(nc, js, total: int, idle_timeout: float) -> bool:
         published = 0
         while published < total:
             batch = min(PUBLISH_CHUNK, total - published)
-            await asyncio.gather(*(js.publish(JOBS_QUEUE, job) for _ in range(batch)))
+            await asyncio.gather(*(send_one() for _ in range(batch)))
             published += batch
             if published % 1000 < PUBLISH_CHUNK:
                 print(f"  Published {published} / {total}...")
@@ -565,10 +580,12 @@ async def wait_until_ready(
                 print(paint(Colors.RED, "Timed out waiting for generator"))
                 return False
             probe = solo(color_index=3, username="Probe", content="probe")
-            await js.publish(JOBS_QUEUE, probe.to_job())
+            await js.publish(
+                JOBS_QUEUE, probe.to_job(), headers={"Nats-Msg-Id": probe.req_id}
+            )
             try:
                 await await_result(
-                    sub, probe.message_id, min(now + PROBE_INTERVAL, deadline)
+                    sub, probe.req_id, min(now + PROBE_INTERVAL, deadline)
                 )
                 break
             except NatsTimeout:

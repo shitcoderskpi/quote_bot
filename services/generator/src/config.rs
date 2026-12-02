@@ -55,7 +55,11 @@ impl Config {
         let encode_workers = parse_usize("ENCODE_WORKERS", 3);
         let publish_conns = parse_usize("PUBLISH_CONNS", 2);
         let batch_max = parse_usize("BATCH_MAX", batching::DEFAULT_MAX_BATCH_FACTOR);
-        let batch_initial = parse_usize("BATCH_INITIAL", 1).min(batch_max);
+        // Start maximal: on an idle queue a large factor only drains what is
+        // actually queued, while a small one forces per-event overhead (GPU
+        // round trips, single-payload publishes) during the cold start. The
+        // controller probes down from here once it has saturated windows.
+        let batch_initial = parse_usize("BATCH_INITIAL", batch_max).min(batch_max);
         let calibration_file = env::var("CALIBRATION_FILE").unwrap_or_default();
 
         Ok(Self {

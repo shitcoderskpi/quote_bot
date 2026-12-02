@@ -35,8 +35,7 @@ pub fn encode_and_compress(
     w: u32,
     h: u32,
     pixels: &[u8],
-    message_id: i64,
-    chat_id: i64,
+    req_id: String,
     pb_buf: &mut BytesMut,
     scratch: &mut BytesMut,
 ) -> Result<Bytes, Box<dyn std::error::Error>> {
@@ -50,7 +49,10 @@ pub fn encode_and_compress(
         .encode(Unstoppable)?;
     record_stage("gen_webp", t);
 
-    let result_img = proto::quote::ResultImage { image: webp_data, message_id, chat_id };
+    let result_img = proto::quote::ResultImage {
+        req_id,
+        outcome: Some(proto::quote::result_image::Outcome::Image(webp_data)),
+    };
 
     pb_buf.clear();
     pb_buf.reserve(result_img.encoded_len());
@@ -133,11 +135,11 @@ impl SceneStage {
         record_stage("gen_decompress", t);
 
         let t = Instant::now();
-        let req = proto::quote::QuoteRequest::decode(&self.decompressed[..])?;
+        let mut req = proto::quote::QuoteRequest::decode(&self.decompressed[..])?;
         record_stage("gen_decode", t);
 
-        let chat_id = req.chat_id;
-        let message_id = req.messages.last().map(|m| m.message_id).unwrap_or(0);
+        let req_id = std::mem::take(&mut req.req_id);
+
         let dpi = req.dpi.unwrap_or(self.cfg.dpi as u32) as f64;
         let theme = if req.theme.is_empty() { "light" } else { &req.theme };
 
@@ -172,8 +174,7 @@ impl SceneStage {
             scene,
             width: scaled_width,
             height: scaled_height,
-            message_id,
-            chat_id,
+            req_id,
             job_start,
         })
     }
@@ -199,7 +200,7 @@ impl EncodeStage {
         while let Some(batch) = recv_batch(&render_rx, batches.factor(Stage::Encode)) {
             record_batch(Stage::Encode.name(), batch.len());
             for job in batch {
-                let RenderedJob { width: w, height: h, frame, message_id, chat_id, job_start } = job;
+                let RenderedJob { width: w, height: h, frame, req_id, job_start } = job;
                 let pixels = match frame {
                     Ok(pixels) => pixels,
                     Err(e) => {
@@ -208,7 +209,7 @@ impl EncodeStage {
                         continue;
                     }
                 };
-                match encode_and_compress(w, h, &pixels, message_id, chat_id, &mut self.pb_buf, &mut self.scratch) {
+                match encode_and_compress(w, h, &pixels, req_id, &mut self.pb_buf, &mut self.scratch) {
                     Ok(payload) => {
                         if let Err(e) = publish_tx.send(EncodedJob { payload, job_start }) {
                             error!("Publish channel closed, stopping encode worker: {}", e);
@@ -279,7 +280,8 @@ mod tests {
 
         let mut pb_buf = BytesMut::new();
         let mut scratch = BytesMut::new();
-        let out = encode_and_compress(w, h, &pixels, 4242, 123456789, &mut pb_buf, &mut scratch)
+        let req_id = "req-4242";
+        let out = encode_and_compress(w, h, &pixels, req_id.to_owned(), &mut pb_buf, &mut scratch)
             .expect("encode_and_compress failed");
 
         let mut decompressed = BytesMut::new();
@@ -287,9 +289,12 @@ mod tests {
 
         let result = proto::quote::ResultImage::decode(&mut decompressed)
             .expect("decode ResultImage failed");
-        assert_eq!(result.message_id, 4242);
-        assert_eq!(result.chat_id, 123456789);
-        assert!(!result.image.is_empty());
+        assert_eq!(result.req_id, req_id);
+        let image = match result.outcome {
+            Some(proto::quote::result_image::Outcome::Image(image)) => image,
+            other => panic!("expected image outcome, got {other:?}"),
+        };
+        assert!(!image.is_empty());
 
         let expected = Encoder::new_rgba(pixels.as_slice(), w, h)
             .preset(Preset::Text)
@@ -297,7 +302,7 @@ mod tests {
             .method(0)
             .encode(Unstoppable)
             .expect("reference webp encode failed");
-        assert_eq!(result.image, expected);
+        assert_eq!(image, expected);
     }
 
     #[test]
@@ -308,23 +313,35 @@ mod tests {
         let mut pb_buf = BytesMut::new();
         let mut scratch = BytesMut::new();
         let first =
-            encode_and_compress(w, h, &pixels, 1, 2, &mut pb_buf, &mut scratch).unwrap();
+            encode_and_compress(w, h, &pixels, "req-1".to_owned(), &mut pb_buf, &mut scratch)
+                .unwrap();
         let first_scratch_len = scratch.len();
         assert!(first_scratch_len >= first.len());
 
         let smaller_pixels = vec![0x11u8; 4 * 4 * 4];
         let dirty =
-            encode_and_compress(4, 4, &smaller_pixels, 3, 4, &mut pb_buf, &mut scratch).unwrap();
+            encode_and_compress(4, 4, &smaller_pixels, "req-3".to_owned(), &mut pb_buf, &mut scratch)
+                .unwrap();
         let mut fresh_scratch = BytesMut::new();
-        let fresh =
-            encode_and_compress(4, 4, &smaller_pixels, 3, 4, &mut pb_buf, &mut fresh_scratch).unwrap();
+        let fresh = encode_and_compress(
+            4,
+            4,
+            &smaller_pixels,
+            "req-3".to_owned(),
+            &mut pb_buf,
+            &mut fresh_scratch,
+        )
+        .unwrap();
         assert_eq!(dirty, fresh);
         assert_eq!(scratch.len(), first_scratch_len);
 
         let mut decompressed = BytesMut::new();
         compressor::decompress(&dirty, &mut decompressed).unwrap();
         let result = proto::quote::ResultImage::decode(&decompressed[..]).unwrap();
-        assert_eq!(result.message_id, 3);
-        assert_eq!(result.chat_id, 4);
+        assert_eq!(result.req_id, "req-3");
+        assert!(matches!(
+            result.outcome,
+            Some(proto::quote::result_image::Outcome::Image(_))
+        ));
     }
 }

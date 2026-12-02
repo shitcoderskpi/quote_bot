@@ -1,7 +1,9 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use quote_generator::compressor;
 use quote_generator::primitives::{Renderer, Viewport};
-use quote_generator::proto::quote::{Author, Entity, QuoteMessage, QuoteRequest, ResultImage};
+use quote_generator::proto::quote::{
+    result_image::Outcome, Author, Entity, QuoteMessage, QuoteRequest, ResultImage,
+};
 use quote_generator::templater::Templater;
 use prost::Message;
 use webpx::{Encoder, Preset, Unstoppable};
@@ -24,7 +26,6 @@ fn author(username: &str, color_index: i32, sender_index: u32) -> Author {
 
 fn msg(username: &str, color_index: i32, sender_index: u32, content: &str, entities: Vec<Entity>) -> QuoteMessage {
     QuoteMessage {
-        message_id: 42,
         author: Some(author(username, color_index, sender_index)),
         content: content.to_owned(),
         entities,
@@ -35,7 +36,7 @@ fn msg(username: &str, color_index: i32, sender_index: u32, content: &str, entit
 /// Mirrors the E2E harness "basic" case.
 fn request_basic() -> QuoteRequest {
     QuoteRequest {
-        chat_id: 123456789,
+        req_id: "UUIDV7".to_owned(),
         theme: "light".to_owned(),
         dpi: Some(96),
         messages: vec![msg("Test User", 3, 0, "Hello, this is a test message!", vec![])],
@@ -56,7 +57,7 @@ fn request_all_entities() -> QuoteRequest {
         ("mention", 31, 7),
     ];
     QuoteRequest {
-        chat_id: 123456789,
+        req_id: "UUIDV7".to_owned(),
         theme: "light".to_owned(),
         dpi: Some(96),
         messages: vec![msg(
@@ -85,7 +86,7 @@ fn request_multi_long() -> QuoteRequest {
          This is a much longer message to test word wrapping inside a group.",
         vec![],
     ));
-    QuoteRequest { chat_id: 123456789, theme: "light".to_owned(), dpi: Some(96), messages }
+    QuoteRequest { req_id: "UUIDV7".to_owned(), theme: "light".to_owned(), dpi: Some(96), messages }
 }
 
 struct BenchTemplater {
@@ -187,7 +188,10 @@ fn bench_encode_and_compress(c: &mut Criterion) {
         .encode(Unstoppable)
         .expect("webp encode");
 
-    let result = ResultImage { image: webp, message_id: 42, chat_id: 123456789 };
+    let result = ResultImage {
+        req_id: "UUIDV7".to_owned(),
+        outcome: Some(Outcome::Image(webp)),
+    };
 
     let mut group = c.benchmark_group("encode_and_compress");
     group.bench_function("webp_lossless", |b| {

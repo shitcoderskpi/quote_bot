@@ -13,17 +13,63 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"bot/pb"
 
 	"github.com/PaulSonOfLars/gotgbot/v2"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext"
+	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"google.golang.org/protobuf/proto"
 )
 
 var avatarClient = &http.Client{Timeout: 10 * time.Second}
+
+// Metadata ties a generated result back to the Telegram message that asked for
+// it. Results no longer carry chat/message ids, so req_id is the only lookup
+// key available when a result comes back from the generator.
+type Metadata struct {
+	ID         string
+	ChatID     int64
+	MessageID  int64
+	EnqueuedAt time.Time
+	done       chan error
+}
+
+type metadataStore struct {
+	mu    sync.Mutex
+	items map[string]*Metadata
+}
+
+func newMetadataStore() *metadataStore {
+	return &metadataStore{items: make(map[string]*Metadata)}
+}
+
+var requestMetadata = newMetadataStore()
+
+func (s *metadataStore) add(m *Metadata) {
+	s.mu.Lock()
+	s.items[m.ID] = m
+	s.mu.Unlock()
+}
+
+func (s *metadataStore) take(id string) (*Metadata, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.items[id]
+	if ok {
+		delete(s.items, id)
+	}
+	return m, ok
+}
+
+func (s *metadataStore) remove(id string) {
+	s.mu.Lock()
+	delete(s.items, id)
+	s.mu.Unlock()
+}
 
 type senderIndexer map[int64]uint32
 
@@ -186,10 +232,9 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 			s := cache.get(m.From, userTag[m.From.Id])
 			senderOf = append(senderOf, s)
 			qmsgs = append(qmsgs, &pb.QuoteMessage{
-				MessageId: m.MessageId,
-				Author:    s.author,
-				Content:   text,
-				Entities:  convertEntities(text, ents),
+				Author:   s.author,
+				Content:  text,
+				Entities: convertEntities(text, ents),
 			})
 		}
 		if len(qmsgs) == 0 {
@@ -203,8 +248,24 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 			}
 		}
 
+		reqId, err := uuid.NewV7()
+		if err != nil {
+			log.Printf("Failed to generate request ID: %v", err)
+			_, _ = msg.Reply(b, "Failed to create quote request", nil)
+			return nil
+		}
+		meta := &Metadata{
+			ID:         reqId.String(),
+			ChatID:     reply.Chat.Id,
+			MessageID:  reply.MessageId,
+			EnqueuedAt: time.Now(),
+			done:       make(chan error, 1),
+		}
+		requestMetadata.add(meta)
+		defer requestMetadata.remove(meta.ID)
+
 		quoteReq := &pb.QuoteRequest{
-			ChatId:   reply.Chat.Id,
+			ReqId:    meta.ID,
 			Theme:    theme,
 			Dpi:      optionalUint32(dpi),
 			Messages: qmsgs,
@@ -222,8 +283,6 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 			return err
 		}
 		compressedData := encoder.EncodeAll(pbData, make([]byte, 0, len(pbData)))
-
-		startMs := time.Now().UnixMilli()
 		jobCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 
@@ -233,55 +292,97 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 			return err
 		}
 
-		resultData, err := queue.Dequeue(jobCtx, "generate:results")
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				_, _ = msg.Reply(b, "Quote generation timed out", nil)
-				return nil
+		select {
+		case err := <-meta.done:
+			if err != nil {
+				log.Printf("Quote %s failed: %v", meta.ID, err)
 			}
-			log.Printf("Failed to dequeue result: %v", err)
-			return err
+		case <-jobCtx.Done():
+			if errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
+				_, _ = msg.Reply(b, "Quote generation timed out", nil)
+			}
 		}
 
-		decoder, err := zstd.NewReader(nil)
+		return nil
+	}
+}
+
+func consumeResults(ctx context.Context, queue Queue, b *gotgbot.Bot, store *metadataStore) {
+	decoder, err := zstd.NewReader(nil)
+	if err != nil {
+		log.Printf("Failed to create zstd decoder: %v", err)
+		return
+	}
+	defer decoder.Close()
+
+	for ctx.Err() == nil {
+		resultData, err := queue.Dequeue(ctx, "generate:results")
 		if err != nil {
-			log.Printf("Failed to create zstd decoder: %v", err)
-			return err
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("Failed to dequeue result: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
-		defer decoder.Close()
+		if len(resultData) == 0 {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+
 		decompressedData, err := decoder.DecodeAll(resultData, nil)
 		if err != nil {
 			log.Printf("Failed to decompress result: %v", err)
-			return err
+			continue
 		}
 
 		var resultImg pb.ResultImage
-		err = proto.Unmarshal(decompressedData, &resultImg)
-		if err != nil {
+		if err := proto.Unmarshal(decompressedData, &resultImg); err != nil {
 			log.Printf("Failed to unmarshal result: %v", err)
-			return err
+			continue
 		}
 
-		log.Printf("\x1b[37;41mTime spent: %d ms\x1b[0m", time.Now().UnixMilli()-startMs)
-
-		chatID := reply.Chat.Id
-		if resultImg.ChatId != 0 {
-			chatID = resultImg.ChatId
+		meta, ok := store.take(resultImg.ReqId)
+		if !ok {
+			if resultImg.ReqId == "" {
+				log.Printf("empty req_id: %d unknown-field bytes, %d payload bytes",
+					len(resultImg.ProtoReflect().GetUnknown()), len(decompressedData))
+			} else {
+				log.Printf("Dropping result for unknown or expired req_id %q", resultImg.ReqId)
+			}
+			continue
 		}
 
-		msgID := reply.MessageId
-		if resultImg.MessageId != 0 {
-			msgID = resultImg.MessageId
-		}
+		queueRT := time.Since(meta.EnqueuedAt)
+		t0 := time.Now()
+		err = deliverResult(b, meta, &resultImg)
+		log.Printf("\x1b[37;41mTTR: queue+generate %v, telegram send %v \x1b[0m", queueRT, time.Since(t0))
+		meta.done <- err
+	}
+}
 
-		_, err = b.SendSticker(chatID, gotgbot.InputFileByReader("quote.webp", bytes.NewReader(resultImg.Image)),
+func deliverResult(b *gotgbot.Bot, meta *Metadata, resultImg *pb.ResultImage) error {
+	reply := &gotgbot.ReplyParameters{MessageId: meta.MessageID}
+	switch outcome := resultImg.Outcome.(type) {
+	case *pb.ResultImage_Image:
+		_, err := b.SendSticker(meta.ChatID, gotgbot.InputFileByReader("quote.webp", bytes.NewReader(outcome.Image)),
 			&gotgbot.SendStickerOpts{
-				ReplyParameters: &gotgbot.ReplyParameters{MessageId: msgID},
+				ReplyParameters: reply,
 			})
 		if err != nil {
 			log.Printf("Failed to send sticker: %v", err)
 		}
-
-		return nil
+		return err
+	case *pb.ResultImage_Error:
+		_, err := b.SendMessage(meta.ChatID, fmt.Sprintf("Quote generation failed: %s", outcome.Error),
+			&gotgbot.SendMessageOpts{
+				ReplyParameters: reply,
+			})
+		if err != nil {
+			log.Printf("Failed to send error message: %v", err)
+		}
+		return err
+	default:
+		return fmt.Errorf("result for %s has no outcome", resultImg.ReqId)
 	}
 }

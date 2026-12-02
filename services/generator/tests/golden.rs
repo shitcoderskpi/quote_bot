@@ -45,7 +45,6 @@ fn msg(
     entities: Vec<Entity>,
 ) -> QuoteMessage {
     QuoteMessage {
-        message_id: 4242,
         author: Some(author(username, color_index, sender_index, status, role)),
         content: content.to_owned(),
         entities,
@@ -62,7 +61,7 @@ fn ent(kind: &str, offset: i32, length: i32) -> Entity {
 /// grouping flags, and non-integer DPI scale.
 fn request_kitchen_sink() -> QuoteRequest {
     QuoteRequest {
-        chat_id: 123456789,
+        req_id: "golden-kitchen-sink".to_owned(),
         theme: "light".to_owned(),
         dpi: Some(DPI),
         messages: vec![
