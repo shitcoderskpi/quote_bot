@@ -72,6 +72,9 @@ pub struct RichText {
     pub default_line_height: Option<f32>,
     pub root_font_size: f64,
     pub spoiler_style: SpoilerStyle,
+    pub spoiler_feather: f32,
+    pub default_letter_spacing: Option<f32>,
+    pub default_baseline_shift: Option<f32>,
 }
 
 impl RichText {
@@ -84,7 +87,7 @@ impl RichText {
             overflow_wrap: parley::OverflowWrap::Normal,
             default_font_size: 16.0,
             default_family: "sans-serif".to_string(),
-            default_color: Paint::solid(Color::BLACK),
+            default_color: Paint::solid(Color::BLACK.into()),
             default_weight: FontWeight::NORMAL,
             default_italic: false,
             default_underline: false,
@@ -92,6 +95,9 @@ impl RichText {
             default_line_height: None,
             root_font_size: 16.0,
             spoiler_style: SpoilerStyle::default(),
+            spoiler_feather: 0.0,
+            default_letter_spacing: None,
+            default_baseline_shift: None,
         }
     }
 
@@ -125,6 +131,17 @@ impl RichText {
             builder.push_default(StyleProperty::LineHeight(parley::style::LineHeight::MetricsRelative(lh)));
         }
         builder.push_default(StyleProperty::OverflowWrap(self.overflow_wrap));
+        if let Some(spacing) = self.default_letter_spacing {
+            builder.push_default(StyleProperty::LetterSpacing(spacing));
+        }
+        if let Some(shift) = self.default_baseline_shift {
+            builder.push_default(StyleProperty::VerticalAlign(
+                parley::style::VerticalAlign::new(
+                    parley::style::AlignmentBaseline::Baseline,
+                    parley::style::BaselineShift::Length(shift),
+                ),
+            ));
+        }
 
         for span in &self.spans {
             if let Some(fs) = span.font_size {
@@ -154,15 +171,11 @@ impl RichText {
                     span.range.clone(),
                 );
             }
-            if span.spoiler {
-                match self.spoiler_style {
-                    SpoilerStyle::Faded => {
-                        builder.push(StyleProperty::Brush(
-                            self.default_color.clone().multiply_alpha(0.3)
-                        ), span.range.clone());
-                    }
-                    _ => {}
-                }
+            if span.spoiler && matches!(self.spoiler_style, SpoilerStyle::Faded) {
+                builder.push(
+                    StyleProperty::Brush(self.default_color.clone()),
+                    span.range.clone(),
+                );
             }
         }
 
@@ -217,7 +230,7 @@ mod tests {
         assert!(rt.wrap);
         assert_eq!(rt.default_font_size, 16.0);
         assert_eq!(rt.default_family, "sans-serif");
-        assert!(matches!(rt.default_color, Paint::Solid(c) if c == Color::BLACK));
+        assert!(matches!(rt.default_color, Paint::Solid(c) if c == Color::BLACK.into()));
         assert_eq!(rt.default_weight, FontWeight::NORMAL);
         assert!(!rt.default_italic);
         assert!(!rt.default_underline);
@@ -280,7 +293,7 @@ mod tests {
         s.italic = true;
         s.underline = true;
         s.strikethrough = true;
-        s.paint = Some(Paint::solid(Color::BLACK));
+        s.paint = Some(Paint::solid(Color::BLACK.into()));
         s.line_height = Some(1.5);
         assert_eq!(s.font_family.as_deref(), Some("monospace"));
         assert_eq!(s.font_size, Some(24.0));
@@ -390,7 +403,7 @@ mod tests {
         span.italic = true;
         span.underline = true;
         span.strikethrough = true;
-        span.paint = Some(Paint::solid(Color::WHITE));
+        span.paint = Some(Paint::solid(Color::WHITE.into()));
         span.line_height = Some(1.5);
         let rt = RichTextBuilder::plain("Hello World")
             .with_span(span)

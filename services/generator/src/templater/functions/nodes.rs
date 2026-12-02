@@ -93,9 +93,9 @@ fn build_rich(text: &str, mods: &SteelVal) -> Result<(RichText, StyleOpts), Stee
         .map_err(|e| SteelErr::new(ErrorKind::TypeMismatch, e.to_string()))?;
     let mut rich = RichText::plain(text);
     let mut opts = StyleOpts {
-        link_brush: Paint::solid(Color::BLACK),
+        link_brush: Paint::solid(Color::BLACK.into()),
         code_family: "monospace".into(),
-        code_brush: Paint::solid(Color::BLACK),
+        code_brush: Paint::solid(Color::BLACK.into()),
     };
 
     for item in &mod_list {
@@ -111,7 +111,6 @@ fn build_rich(text: &str, mods: &SteelVal) -> Result<(RichText, StyleOpts), Stee
     Ok((rich, opts))
 }
 
-/// Maps Telegram message entities onto styled spans of the text.
 fn apply_entities(rich: &mut RichText, entities: TextEntities, opts: &StyleOpts) {
     let mut span_vec: Vec<Span> = Vec::with_capacity(entities.as_slice().len());
     for ent in entities.into_iter() {
@@ -336,7 +335,7 @@ mod tests {
     #[test]
     fn make_text_with_link_color_and_code_family() {
         let content = SteelVal::StringV("links".into());
-        let lc = TextMod::LinkBrush(Paint::solid(Color::WHITE));
+        let lc = TextMod::LinkBrush(Paint::solid(Color::WHITE.into()));
         let cf = TextMod::CodeFamily("Fira Code".into());
         let mods = make_steel_list(vec![
             lc.into_steelval().unwrap(),
@@ -371,7 +370,7 @@ mod tests {
     #[test]
     fn make_shape_with_fill() {
         let kind = SteelShapeKind::new(ShapeKind::Circle);
-        let fill_mod = ShapeMod::Fill(Paint::solid(Color::BLACK));
+        let fill_mod = ShapeMod::Fill(Paint::solid(Color::BLACK.into()));
         let mods = make_steel_list(vec![fill_mod.into_steelval().unwrap()]);
         let result = fn_make_shape(kind, mods).unwrap();
         let node = result.0.take().unwrap();
@@ -383,7 +382,7 @@ mod tests {
         let kind = SteelShapeKind::new(ShapeKind::Circle);
         let stroke_mod = ShapeMod::Stroke(crate::primitives::paint::Stroke {
             width: 3.0,
-            color: Color::WHITE,
+            color: Color::WHITE.into(),
         });
         let mods = make_steel_list(vec![stroke_mod.into_steelval().unwrap()]);
         let result = fn_make_shape(kind, mods).unwrap();

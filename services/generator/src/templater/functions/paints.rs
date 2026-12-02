@@ -1,11 +1,12 @@
 use super::helpers::steel_list_to_vec;
 use crate::primitives::paint::{Paint, Stop};
 use crate::templater::types::{SchemeNumber, SteelAngle, SteelColor, SteelPaint, SteelStop};
+use smallvec::SmallVec;
+use steel::SteelErr;
 use steel::rerrs::ErrorKind;
 use steel::rvals::{FromSteelVal, SteelVal};
 use steel::steel_vm::engine::Engine;
 use steel::steel_vm::register_fn::RegisterFn;
-use steel::SteelErr;
 
 pub(super) fn register(engine: &mut Engine) {
     engine.register_fn("solid", fn_solid);
@@ -40,17 +41,16 @@ fn fn_make_linear_gradient(args: SteelVal) -> Result<SteelPaint, SteelErr> {
         return Ok(SteelPaint(Paint::LinearGradient {
             start: (0.0, 0.0),
             end: (0.0, 1.0),
-            stops: vec![
+            stops: SmallVec::from_slice([
                 Stop { offset: 0.0, color: top.0 },
                 Stop { offset: 1.0, color: bottom.0 },
-            ],
+            ].as_ref()),
             extend: Default::default(),
-            alpha: 1.0,
         }));
     }
 
     let mut angle_deg: f64 = 0.0;
-    let mut stops: Vec<Stop> = Vec::new();
+    let mut stops: SmallVec<[Stop; 4]> = SmallVec::new();
 
     for item in &list {
         if let Ok(a) = SteelAngle::from_steelval(item) {
@@ -82,7 +82,6 @@ fn fn_make_linear_gradient(args: SteelVal) -> Result<SteelPaint, SteelErr> {
         end,
         stops,
         extend: Default::default(),
-        alpha: 1.0,
     }))
 }
 
@@ -98,16 +97,16 @@ fn fn_make_radial_gradient(args: SteelVal) -> Result<SteelPaint, SteelErr> {
         return Ok(SteelPaint(Paint::RadialGradient {
             center: (0.5, 0.5),
             radius: 0.5,
-            stops: vec![
+            stops: SmallVec::from_slice([
                 Stop { offset: 0.0, color: inner.0 },
                 Stop { offset: 1.0, color: outer.0 },
-            ],
+            ].as_ref()
+            ),
             extend: Default::default(),
-            alpha: 1.0,
         }));
     }
 
-    let mut stops: Vec<Stop> = Vec::new();
+    let mut stops: SmallVec<[Stop; 4]> = SmallVec::new();
     for item in &list {
         if let Ok(s) = SteelStop::from_steelval(item) {
             stops.push(Stop { offset: s.offset, color: s.color });
@@ -130,7 +129,6 @@ fn fn_make_radial_gradient(args: SteelVal) -> Result<SteelPaint, SteelErr> {
         radius: 0.5,
         stops,
         extend: Default::default(),
-        alpha: 1.0,
     }))
 }
 
@@ -138,7 +136,7 @@ fn fn_make_sweep_gradient(args: SteelVal) -> Result<SteelPaint, SteelErr> {
     let list = steel_list_to_vec(&args)?;
 
     let mut angles: Vec<f32> = Vec::new();
-    let mut stops: Vec<Stop> = Vec::new();
+    let mut stops: SmallVec<[Stop; 4]> = SmallVec::new();
 
     for item in &list {
         if let Ok(a) = SteelAngle::from_steelval(item) {
@@ -169,7 +167,6 @@ fn fn_make_sweep_gradient(args: SteelVal) -> Result<SteelPaint, SteelErr> {
         end_angle,
         stops,
         extend: Default::default(),
-        alpha: 1.0,
     }))
 }
 
@@ -181,7 +178,7 @@ mod tests {
     use vello::peniko::Color;
 
     fn steel_stop(pct: f64, r: u8, g: u8, b: u8) -> SteelVal {
-        let stop = fn_stop(steel_num(pct), SteelColor(Color::from_rgb8(r, g, b)));
+        let stop = fn_stop(steel_num(pct), SteelColor(Color::from_rgb8(r, g, b).into()));
         stop.into_steelval().unwrap()
     }
 
@@ -192,7 +189,7 @@ mod tests {
 
     #[test]
     fn solid_wraps_color() {
-        let c = SteelColor(Color::BLACK);
+        let c = SteelColor(Color::BLACK.into());
         let p = fn_solid(c);
         assert!(matches!(p.0, Paint::Solid(_)));
     }
@@ -205,7 +202,7 @@ mod tests {
 
     #[test]
     fn stop_normalizes_offset() {
-        let s = fn_stop(steel_num(50.0), SteelColor(Color::BLACK));
+        let s = fn_stop(steel_num(50.0), SteelColor(Color::BLACK.into()));
         assert!((s.offset - 0.5).abs() < 0.0001);
     }
 

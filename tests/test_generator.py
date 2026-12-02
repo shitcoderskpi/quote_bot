@@ -64,9 +64,11 @@ class FakeMessage:
     image_bytes: Optional[bytes] = None
 
     def __post_init__(self):
-        units = len(self.content.encode("utf-16-le")) // 2
+        # Entity offsets/lengths are byte offsets into the content: the bot
+        # service converts Telegram's UTF-16 offsets before sending them.
+        nbytes = len(self.content.encode("utf-8"))
         for ent in self.entities:
-            if ent["offset"] < 0 or ent["offset"] + ent["length"] > units:
+            if ent["offset"] < 0 or ent["offset"] + ent["length"] > nbytes:
                 raise ValueError(f"entity out of range: {ent} in {self.content!r}")
 
     def to_pb(self) -> "quote_pb2.QuoteMessage":
@@ -113,6 +115,28 @@ class FakeQuote:
 
 def solo(theme: str = "light", dpi: Optional[int] = None, **kw) -> FakeQuote:
     return FakeQuote([FakeMessage(**kw)], theme=theme, dpi=dpi)
+
+
+# Spoiler texts. Entity offsets and lengths are byte offsets into the content
+# (the bot service converts Telegram's UTF-16 offsets), so for these ASCII
+# strings the offsets are plain character counts.
+SPOILER_LONG_PREFIX = (
+    "The plan is to meet at the usual place and wait for everyone to "
+)
+SPOILER_LONG = (
+    "arrive before we say anything about it, because the whole point "
+    "is that nobody else should know that we already agreed on the "
+    "details of the whole thing last week."
+)
+SPOILER_RUNS_PREFIX = "Look: "
+SPOILER_RUNS = "secret sauce secret bold secret italic secret"
+SPOILER_MULTI_FIRST = "First one is short."
+SPOILER_MULTI_SECOND = (
+    "Second one is much longer and wraps over "
+    "more than a single line of the bubble, so it has to be feathered "
+    "and masked on every line it touches."
+)
+SPOILER_MULTI_THIRD = "Third is short again."
 
 
 def build_tests() -> dict[str, FakeQuote]:
@@ -297,6 +321,81 @@ def build_tests() -> dict[str, FakeQuote]:
             ],
             dpi=150,
         ),
+        "spoiler_long": solo(
+            color_index=3,
+            username="Spoiler User",
+            content=SPOILER_LONG_PREFIX + SPOILER_LONG,
+            entities=[
+                {
+                    "type": "spoiler",
+                    "offset": len(SPOILER_LONG_PREFIX),
+                    "length": len(SPOILER_LONG),
+                },
+            ],
+        ),
+        "spoiler_runs": solo(
+            color_index=4,
+            username="Run Cutter",
+            content=SPOILER_RUNS_PREFIX + SPOILER_RUNS + " end",
+            entities=[
+                {
+                    "type": "spoiler",
+                    "offset": len(SPOILER_RUNS_PREFIX),
+                    "length": len(SPOILER_RUNS),
+                },
+                {
+                    "type": "bold",
+                    "offset": len(SPOILER_RUNS_PREFIX + "secret sauce secret "),
+                    "length": len("bold"),
+                },
+                {
+                    "type": "italic",
+                    "offset": len(SPOILER_RUNS_PREFIX + "secret sauce secret bold secret "),
+                    "length": len("italic"),
+                },
+            ],
+        ),
+        "spoiler_multiple": solo(
+            color_index=5,
+            username="Many Spoilers",
+            content=(
+                SPOILER_MULTI_FIRST
+                + " "
+                + SPOILER_MULTI_SECOND
+                + " "
+                + SPOILER_MULTI_THIRD
+            ),
+            entities=[
+                {"type": "spoiler", "offset": 0, "length": len(SPOILER_MULTI_FIRST)},
+                {
+                    "type": "spoiler",
+                    "offset": len(SPOILER_MULTI_FIRST) + 1,
+                    "length": len(SPOILER_MULTI_SECOND),
+                },
+                {
+                    "type": "spoiler",
+                    "offset": len(SPOILER_MULTI_FIRST) + 1 + len(SPOILER_MULTI_SECOND) + 1,
+                    "length": len(SPOILER_MULTI_THIRD),
+                },
+            ],
+        ),
+        "spoiler_edges": solo(
+            color_index=6,
+            username="Edge Spoiler",
+            content="Hidden at the start, visible in the middle, hidden at the end",
+            entities=[
+                {
+                    "type": "spoiler",
+                    "offset": 0,
+                    "length": len("Hidden at the start"),
+                },
+                {
+                    "type": "spoiler",
+                    "offset": len("Hidden at the start, visible in the middle, "),
+                    "length": len("hidden at the end"),
+                },
+            ],
+        ),
     }
 
 
@@ -399,9 +498,7 @@ async def run_test(
     print(
         f"  {paint(Colors.DIM, f'Image     : {len(img)} bytes ({'WebP' if webp else 'unknown'})')}"
     )
-    print(
-        f"  {paint(Colors.DIM, f'Header    : req_id={result.req_id}')}"
-    )
+    print(f"  {paint(Colors.DIM, f'Header    : req_id={result.req_id}')}")
     print(f"  {paint(Colors.DIM, f'Roundtrip : {elapsed_ms:.0f} ms')}")
 
     if not webp:

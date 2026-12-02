@@ -10,6 +10,7 @@ use steel::steel_vm::engine::Engine;
 use steel::steel_vm::register_fn::RegisterFn;
 use steel::SteelErr;
 use taffy::prelude::*;
+use vello::peniko::Mix;
 
 pub(super) fn register(engine: &mut Engine) {
     engine.register_fn("direction", fn_direction);
@@ -41,6 +42,7 @@ pub(super) fn register(engine: &mut Engine) {
 
     engine.register_fn("opacity", fn_opacity);
     engine.register_fn("rotate", fn_rotate);
+    engine.register_fn("blend-mode", fn_blend_mode);
 
     // Zero-argument aliases for common modifier combinations.
     engine.register_fn("flex-row", || StyleMod::Direction(FlexDirection::Row));
@@ -170,6 +172,33 @@ fn fn_inset(
 
 fn fn_opacity(v: SchemeNumber) -> StyleMod { StyleMod::Opacity(v.0 as f32) }
 fn fn_rotate(v: SchemeNumber) -> StyleMod { StyleMod::Rotate(v.0) }
+
+fn fn_blend_mode(val: SteelVal) -> Result<StyleMod, SteelErr> {
+    let s = symbol_str(&val, "blend-mode")?;
+    let mix = match s.as_ref() {
+        "normal" => Mix::Normal,
+        "multiply" => Mix::Multiply,
+        "screen" => Mix::Screen,
+        "overlay" => Mix::Overlay,
+        "darken" => Mix::Darken,
+        "lighten" => Mix::Lighten,
+        "color-dodge" => Mix::ColorDodge,
+        "color-burn" => Mix::ColorBurn,
+        "hard-light" => Mix::HardLight,
+        "soft-light" => Mix::SoftLight,
+        "difference" => Mix::Difference,
+        "exclusion" => Mix::Exclusion,
+        "hue" => Mix::Hue,
+        "saturation" => Mix::Saturation,
+        "color" => Mix::Color,
+        "luminosity" => Mix::Luminosity,
+        _ => return Err(SteelErr::new(
+            ErrorKind::BadSyntax,
+            format!("blend-mode: unknown value '{}', expected one of: normal, multiply, screen, overlay, darken, lighten, color-dodge, color-burn, hard-light, soft-light, difference, exclusion, hue, saturation, color, luminosity", s)
+        )),
+    };
+    Ok(StyleMod::BlendMode(mix))
+}
 
 #[cfg(test)]
 mod tests {

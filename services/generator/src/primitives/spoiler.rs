@@ -3,10 +3,15 @@ use parley::Run;
 use smallvec::SmallVec;
 use std::ops::Range;
 
-pub struct SpoilerSegment {
+pub struct SpoilerSegment<'a> {
     pub start: f64,
     pub end: f64,
+    /// Byte range of the cluster the segment was built from.
     pub text_range: Range<usize>,
+    /// Byte range of the spoiler span the segment belongs to. The noise
+    /// pattern is seeded from this, so every spoiler in a quote gets its own
+    /// pattern while the same quote always renders the same.
+    pub span_range: &'a Range<usize>,
 }
 
 fn is_overlapping(span: &Span, cluster_range: &Range<usize>) -> bool {
@@ -19,7 +24,7 @@ pub(crate) fn spoiler_segments<'a>(
     run: &Run<crate::primitives::paint::Paint>,
     spans: impl Iterator<Item = &'a Span>,
     run_start_x: f64,
-) -> SmallVec<[SpoilerSegment; 2]> {
+) -> SmallVec<[SpoilerSegment<'a>; 2]> {
     let mut segments = SmallVec::<[SpoilerSegment; 2]>::new();
 
     for span in spans {
@@ -45,7 +50,12 @@ pub(crate) fn spoiler_segments<'a>(
         }
 
         if let Some((x_start, byte_start)) = seg {
-            segments.push(SpoilerSegment { start: x_start, end: seg_end_x, text_range: byte_start..seg_end_byte });
+            segments.push(SpoilerSegment {
+                start: x_start,
+                end: seg_end_x,
+                text_range: byte_start..seg_end_byte,
+                span_range: &span.range,
+            });
         }
     }
     segments

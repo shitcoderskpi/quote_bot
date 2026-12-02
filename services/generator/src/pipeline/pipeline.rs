@@ -2,7 +2,8 @@ use crate::config::Config;
 use super::batching::{recv_batch, BatchControl, Stage};
 use super::metrics::{record_batch, record_stage};
 use crate::primitives::{Renderer, Viewport};
-use crate::renderer::{RenderedJob, SceneTask};
+use crate::renderer::{FailedJob, RenderedJob, SceneOutput, SceneTask};
+use crate::pipeline::error::{error_result, FailureKind, RenderError};
 use crate::templater::Templater;
 use crate::{compressor, proto};
 use crossbeam_channel::{Receiver, Sender};
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use steel::compiler::program::Executable;
-use steel::rerrs::ErrorKind;
+use steel::rerrs::ErrorKind as SteelErrorKind;
 use steel::SteelErr;
 use tracing::error;
 use vello::Scene;
@@ -20,6 +21,18 @@ use webpx::{Encoder, Preset, Unstoppable};
 pub struct QueuedJob {
     pub payload: Bytes,
     pub job_start: Instant,
+}
+
+/// A stable hash of the request id, used to seed the spoiler noise. FNV-1a
+/// is used instead of the standard library hasher so the pattern of a quote
+/// does not change when the toolchain does.
+pub fn seed_for_request(req_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in req_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 pub struct EncodedJob {
@@ -103,71 +116,92 @@ impl SceneStage {
     pub fn run(
         mut self,
         job_rx: Receiver<QueuedJob>,
-        scene_tx: Sender<SceneTask>,
+        scene_tx: Sender<SceneOutput>,
         batches: Arc<BatchControl>,
     ) {
         while let Some(batch) = recv_batch(&job_rx, batches.factor(Stage::Scene)) {
             record_batch(Stage::Scene.name(), batch.len());
             for job in batch {
-                match self.process_one(job) {
-                    Ok(task) => {
-                        if scene_tx.send(task).is_err() {
-                            error!("GPU stage is gone, stopping scene worker");
-                            return;
-                        }
-                    }
+                let req_id = self.peek_req_id(&job);
+                let job_start = job.job_start;
+                let output = match self.process_one(job) {
+                    Ok(task) => SceneOutput::Task(task),
                     Err(e) => {
                         metrics::counter!("generator_failures_total").increment(1);
-                        error!("Job failed: {}", e);
+                        error!("Job {} failed: {}", req_id, e);
+                        SceneOutput::Failed(FailedJob { req_id, job_start, error: e })
                     }
+                };
+                if scene_tx.send(output).is_err() {
+                    error!("GPU stage is gone, stopping scene worker");
+                    return;
                 }
             }
         }
     }
 
-    fn process_one(&mut self, job: QueuedJob) -> Result<SceneTask, Box<dyn std::error::Error>> {
+    /// Reads the request id out of a queued job without consuming it, so a
+    /// failed job can still be reported to the caller.
+    fn peek_req_id(&mut self, job: &QueuedJob) -> String {
+        use prost::Message;
+        self.decompressed.clear();
+        if compressor::decompress(job.payload.as_ref(), &mut self.decompressed).is_err() {
+            return String::new();
+        }
+        proto::quote::QuoteRequest::decode(&self.decompressed[..])
+            .map(|req| req.req_id)
+            .unwrap_or_default()
+    }
+
+    fn process_one(&mut self, job: QueuedJob) -> Result<SceneTask, RenderError> {
         use prost::Message;
         let QueuedJob { payload, job_start } = job;
         self.decompressed.clear();
 
         let t = Instant::now();
-        compressor::decompress(payload.as_ref(), &mut self.decompressed)?;
+        compressor::decompress(payload.as_ref(), &mut self.decompressed)
+            .map_err(|e| RenderError::internal(format!("decompress failed: {e}")))?;
         record_stage("gen_decompress", t);
 
         let t = Instant::now();
-        let mut req = proto::quote::QuoteRequest::decode(&self.decompressed[..])?;
+        let mut req = proto::quote::QuoteRequest::decode(&self.decompressed[..])
+            .map_err(|e| RenderError::internal(format!("request decode failed: {e}")))?;
         record_stage("gen_decode", t);
 
         let req_id = std::mem::take(&mut req.req_id);
+        let seed = seed_for_request(&req_id);
 
         let dpi = req.dpi.unwrap_or(self.cfg.dpi as u32) as f64;
         let theme = if req.theme.is_empty() { "light" } else { &req.theme };
 
-        let executable = self.themes.get(theme).ok_or_else(|| format!("Template {} not found", theme))?;
+        let executable = self.themes.get(theme).ok_or_else(|| {
+            RenderError::user(format!("Unknown theme \"{theme}\""))
+        })?;
 
         let t = Instant::now();
-        let node_tree = self.templater.render_template(executable, req)?;
+        let node_tree = self.templater.render_template(executable, req)
+            .map_err(|e| RenderError::internal(format!("template rendering failed: {e}")))?;
         record_stage("gen_template", t);
 
         let viewport = Viewport { width: 1.0, height: 1.0 };
 
         let t = Instant::now();
-        let (width, height, root_id) = self.renderer.compute_layout(&node_tree, viewport)?;
+        let (width, height, root_id) = self.renderer.compute_layout(&node_tree, viewport)
+            .map_err(|e| RenderError::internal(format!("layout failed: {e}")))?;
         record_stage("gen_layout", t);
 
         let scale = dpi / 96.0;
         let scaled_width = (width * scale).ceil() as u32;
         let scaled_height = (height * scale).ceil() as u32;
 
-        let mut scene = self
-            .scene
+        let mut scene = self.scene
             .take()
             .or_else(|| self.scene_recycle.as_ref().and_then(|r| r.try_recv().ok()))
             .unwrap_or_else(Scene::new);
         scene.reset();
 
         let t = Instant::now();
-        self.renderer.render_scaled(&mut scene, &node_tree, root_id, scale);
+        self.renderer.render_scaled(&mut scene, &node_tree, root_id, scale, seed);
         record_stage("gen_scene", t);
 
         Ok(SceneTask {
@@ -205,7 +239,11 @@ impl EncodeStage {
                     Ok(pixels) => pixels,
                     Err(e) => {
                         metrics::counter!("generator_failures_total").increment(1);
-                        error!("GPU render failed: {}", e);
+                        error!("Render failed for {}: {}", req_id, e);
+                        if let Err(err) = self.publish_error(req_id, &e, job_start, &publish_tx) {
+                            error!("{}", err);
+                            return;
+                        }
                         continue;
                     }
                 };
@@ -224,6 +262,38 @@ impl EncodeStage {
                 let _ = recycle_tx.try_send(pixels);
             }
         }
+    }
+
+    /// Publishes an error result for a failed job, so the caller gets an
+    /// answer instead of waiting for a timeout.
+    fn publish_error(
+        &mut self,
+        req_id: String,
+        error: &RenderError,
+        job_start: Instant,
+        publish_tx: &Sender<EncodedJob>,
+    ) -> Result<(), String> {
+        metrics::counter!("generator_error_results_total").increment(1);
+        if error.kind == FailureKind::User {
+            metrics::counter!("generator_user_errors_total").increment(1);
+        }
+        let result = error_result(req_id, error);
+        use prost::Message;
+        self.pb_buf.clear();
+        self.pb_buf.reserve(result.encoded_len());
+        if let Err(e) = result.encode(&mut self.pb_buf) {
+            return Err(format!("Failed to encode error result: {e}"));
+        }
+        let cap = compressor::max_compressed_size(self.pb_buf.len());
+        if self.scratch.len() < cap {
+            self.scratch.resize(cap, 0);
+        }
+        let n = compressor::compress(&self.pb_buf, 4, self.scratch.as_mut())
+            .map_err(|e| format!("Failed to compress error result: {e}"))?;
+        let payload = Bytes::copy_from_slice(&self.scratch[..n]);
+        publish_tx
+            .send(EncodedJob { payload, job_start })
+            .map_err(|e| format!("Publish channel closed: {e}"))
     }
 }
 
@@ -252,7 +322,7 @@ pub fn read_and_compile_templates(dir: &str, templater: &mut Templater) -> Resul
             },
             Err(e) => {
                 return Err(SteelErr::new(
-                    ErrorKind::Parse,
+                    SteelErrorKind::Parse,
                     format!("Failed to compile template {}: {}", name, e)
                 ));
             }
@@ -264,6 +334,7 @@ pub fn read_and_compile_templates(dir: &str, templater: &mut Templater) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use super::*;
     use prost::Message;
 
@@ -343,5 +414,75 @@ mod tests {
             result.outcome,
             Some(proto::quote::result_image::Outcome::Image(_))
         ));
+    }
+
+    #[test]
+    fn encode_stage_publishes_an_error_result_for_a_failed_job() {
+        let (render_tx, render_rx) = crossbeam_channel::unbounded::<RenderedJob>();
+        let (publish_tx, publish_rx) = crossbeam_channel::unbounded::<EncodedJob>();
+        let (recycle_tx, _recycle_rx) = crossbeam_channel::unbounded::<BytesMut>();
+        let batches = Arc::new(BatchControl::new(8, 1));
+
+        render_tx
+            .send(RenderedJob {
+                width: 0,
+                height: 0,
+                frame: Err(RenderError::user("Unknown theme \"neon\"")),
+                req_id: "req-err-1".to_owned(),
+                job_start: Instant::now(),
+            })
+            .unwrap();
+        drop(render_tx);
+
+        let stage = EncodeStage::new();
+        std::thread::spawn(move || stage.run(render_rx, publish_tx, recycle_tx, batches));
+
+        let encoded = publish_rx.recv_timeout(Duration::from_secs(5)).expect("no error result");
+        let mut decompressed = BytesMut::new();
+        compressor::decompress(encoded.payload.as_ref(), &mut decompressed).unwrap();
+        let result = proto::quote::ResultImage::decode(&decompressed[..]).unwrap();
+
+        assert_eq!(result.req_id, "req-err-1");
+        match result.outcome {
+            Some(proto::quote::result_image::Outcome::Error(msg)) => {
+                assert_eq!(msg, "Unknown theme \"neon\"");
+            }
+            other => panic!("expected error outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn internal_errors_do_not_leak_details_to_the_caller() {
+        let (render_tx, render_rx) = crossbeam_channel::unbounded::<RenderedJob>();
+        let (publish_tx, publish_rx) = crossbeam_channel::unbounded::<EncodedJob>();
+        let (recycle_tx, _recycle_rx) = crossbeam_channel::unbounded::<BytesMut>();
+        let batches = Arc::new(BatchControl::new(8, 1));
+
+        render_tx
+            .send(RenderedJob {
+                width: 0,
+                height: 0,
+                frame: Err(RenderError::internal("device lost: secret detail")),
+                req_id: "req-err-2".to_owned(),
+                job_start: Instant::now(),
+            })
+            .unwrap();
+        drop(render_tx);
+
+        let stage = EncodeStage::new();
+        std::thread::spawn(move || stage.run(render_rx, publish_tx, recycle_tx, batches));
+
+        let encoded = publish_rx.recv_timeout(Duration::from_secs(5)).expect("no error result");
+        let mut decompressed = BytesMut::new();
+        compressor::decompress(encoded.payload.as_ref(), &mut decompressed).unwrap();
+        let result = proto::quote::ResultImage::decode(&decompressed[..]).unwrap();
+
+        match result.outcome {
+            Some(proto::quote::result_image::Outcome::Error(msg)) => {
+                assert!(!msg.contains("secret detail"), "leaked: {msg}");
+                assert_eq!(msg, "internal error while rendering the quote");
+            }
+            other => panic!("expected error outcome, got {other:?}"),
+        }
     }
 }

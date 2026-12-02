@@ -51,8 +51,6 @@ Missing keys evaluate to the given default instead of raising an error.
 | `group_start`         | bool   | `#t` on the first message of a group from one sender                               |
 | `group_end`           | bool   | `#t` on the last message of a group from one sender                                |
 
----
-
 ## Units
 
 | Call            | Description                                 |
@@ -66,8 +64,6 @@ Missing keys evaluate to the given default instead of raising an error.
 | `(stretch)`     | Fits the available size of the container    |
 | `(auto)`        | Auto sizing                                 |
 
----
-
 ## Colors
 
 | Call             | Example              | Description                                                               |
@@ -76,9 +72,7 @@ Missing keys evaluate to the given default instead of raising an error.
 | `(rgb R G B)`    | `(rgb 255 0 0)`      | RGB, each 0–255                                                           |
 | `(rgba R G B A)` | `(rgba 255 0 0 128)` | RGBA, each 0–255                                                          |
 
----
-
-## Paints (fill / stroke values)
+## Paints
 
 | Call                                    | Example                                                                                | Description                                   |
 |-----------------------------------------|----------------------------------------------------------------------------------------|-----------------------------------------------|
@@ -94,7 +88,7 @@ Missing keys evaluate to the given default instead of raising an error.
 | Call               | Description                                                                                    |
 |--------------------|------------------------------------------------------------------------------------------------|
 | `(angle DEG)`      | Gradient angle in degrees. CSS semantics: `0` points up, `90` points right, `180` points down. |
-| `(stop PCT COLOR)` | Gradient color stop at percentage `0`–`100`.                                                   |
+| `(stop PCT COLOR)` | Gradient color stop at percentage `0`-`100`.                                                   |
 
 **Example:**
 ```scheme
@@ -103,8 +97,6 @@ Missing keys evaluate to the given default instead of raising an error.
   (stop 50  (hex "#4ECDC4"))
   (stop 100 (hex "#45B7D1")))
 ```
-
----
 
 ## Shapes
 
@@ -120,8 +112,6 @@ Missing keys evaluate to the given default instead of raising an error.
 
 All forms without a size are laid out by the node's box; explicit sizes set the
 clip/layout dimensions when used as an image clip shape.
-
----
 
 ## Node Constructors
 
@@ -140,8 +130,6 @@ Children that evaluate to `void` or `'()` are silently skipped.
 A `node` with no explicit `style` uses default flex layout. A single non-group child is
 unwrapped, so `(node (style ...) (shape ...))` is a styled shape node, not a group around it.
 
----
-
 ### `(text CONTENT [MODS...])`
 
 Creates a text node. First arg is the string content; remaining args are text modifiers.
@@ -157,26 +145,49 @@ Creates a text node. First arg is the string content; remaining args are text mo
 
 #### Text modifiers
 
-| Call                  | Description                                                                |
-|-----------------------|----------------------------------------------------------------------------|
-| `(size (unit))`       | Font size                                                                  |
-| `(color C)`           | Text color, or any paint                                                   |
-| `(family STR)`        | Font family name. `"sans-serif"`, `"Inter"`, etc.                          |
-| `(weight N)`          | Font weight                                                                |
-| `(italic)`            | Sets italic font style                                                     |
-| `(underline)`         | Adds an underline                                                          |
-| `(strikethrough)`     | Adds a strikethrough                                                       |
-| `(link-color C)`      | Sets color for links                                                       |
-| `(code-color C)`      | Sets the color of inline code / pre text                                   |
-| `(code-family S)`     | Sets font family for inline code                                           |
-| `(line-height N)`     | Sets relative line height                                                  |
-| `(wrap BOOL)`         | Sets whether text should wrap (`#t` or `#f`)                               |
-| `(overflow-wrap SYM)` | `'normal`, `'anywhere`, `'break-word`                                      |
-| `(align SYM)`         | `'start`, `'center`, `'end`, `'justify`                                    |
-| `(spoiler SYM)`       | Spoiler style: `'none`, `'tg-masked`, `'tg-overlay`, `'redacted`, `'faded` |
+| Call                    | Description                                                                |
+|-------------------------|----------------------------------------------------------------------------|
+| `(size DIM)`            | Font size                                                                  |
+| `(color C)`             | Text color, or any paint                                                   |
+| `(family STR)`          | Font family name. `"sans-serif"`, `"Inter"`, etc.                          |
+| `(weight N)`            | Font weight                                                                |
+| `(italic)`              | Sets italic font style                                                     |
+| `(underline)`           | Adds an underline                                                          |
+| `(strikethrough)`       | Adds a strikethrough                                                       |
+| `(link-color C)`        | Sets color for links                                                       |
+| `(code-color C)`        | Sets the color of inline code / pre text                                   |
+| `(code-family S)`       | Sets font family for inline code                                           |
+| `(line-height N)`       | Sets relative line height                                                  |
+| `(wrap BOOL)`           | Sets whether text should wrap (`#t` or `#f`)                               |
+| `(overflow-wrap SYM)`   | `'normal`, `'anywhere`, `'break-word`                                      |
+| `(align SYM)`           | `'start`, `'center`, `'end`, `'justify`                                    |
+| `(spoiler SYM)`         | Spoiler style: `'none`, `'tg-masked`, `'tg-overlay`, `'redacted`, `'faded` |
+| `(spoiler-feather DIM)` | Width of the fade at the edges of a spoiler. `0` keeps hard edges.         |
+| `(letter-spacing DIM)`  | Extra space between letters, in                                            |
+| `(baseline-shift DIM)`  | Moves the text up (positive) or down (negative), in                        |
 
 Weight aliases: `(thin)` 100, `(extra-light)` 200, `(light)` 300, `(regular)` 400,
 `(medium)` 500, `(semi-bold)` 600, `(bold)` 700, `(extra-bold)` 800, `(black)` 900.
+
+#### Spoiler styles
+
+`(spoiler SYM)` picks how a spoiler entity is drawn:
+
+| Style         | Appearance                                               |
+|---------------|----------------------------------------------------------|
+| `'none`       | No spoiler treatment, the text is shown as-is            |
+| `'tg-masked`  | Telegram-like noise pattern over the hidden text         |
+| `'tg-overlay` | The text stays visible, dimmed by a noise pattern on top |
+| `'redacted`   | The text is covered by a solid bar                       |
+| `'faded`      | The text is dimmed to 30% opacity                        |
+
+The noise pattern is seeded from the request id and the position of the spoiler in the
+message, so every spoiler in a quote gets its own pattern while the same quote always
+renders the same way.
+
+`(spoiler-feather DIM)` fades the edges of a spoiler over `DIM` instead of ending in a
+hard edge. A spoiler that continues on the next line is not feathered at the line break,
+because that is not a real spoiler boundary.
 
 ### Apply Telegram richtext entities to a text
 Tell the engine that this text field is the one getting Telegram entities, using a keyword
@@ -194,8 +205,6 @@ parameter after the content string:
 > Entity types are applied automatically: bold/italic/underline/strikethrough/spoiler get their
 > styles, `code`/`pre` get `(code-family)` and `(code-color)`, link-like entities get
 > `(link-color)` and an underline. Unknown entity types are ignored.
-
----
 
 ### `(shape KIND [MODS...])`
 
@@ -216,8 +225,6 @@ Creates a shape node with optional fill and stroke.
 | `(fill PAINT)`         | Fill paint for the shape                                                                                      |
 | `(stroke PAINT WIDTH)` | Stroke paint + width for the shape. Only solid paints produce a colored stroke; gradients fall back to black. |
 
----
-
 ### `(image DATA [CLIP])`
 
 Creates an image node from a JPEG image (only!). Optionally specify a clip shape.
@@ -228,8 +235,6 @@ A clip shape with explicit dimensions also sizes the node.
 ```
 
 An empty or absent image produces an empty node, so a template can use it unconditionally.
-
----
 
 ## Style
 
@@ -294,10 +299,15 @@ These accept a value argument and return a style modifier. Use inside `(style ..
 
 #### Visual
 
-| Call          | Arg     | Description  |
-|---------------|---------|--------------|
-| `(opacity N)` | 0.0–1.0 | Node opacity |
-| `(rotate N)`  | degrees | Rotation     |
+| Call             | Arg     | Description                                      |
+|------------------|---------|--------------------------------------------------|
+| `(opacity N)`    | 0.0-1.0 | Node opacity                                     |
+| `(rotate N)`     | degrees | Rotation                                         |
+| `(blend-mode S)` | symbol  | How the node is composited onto what is below it |
+
+Blend modes: `'normal`, `'multiply`, `'screen`, `'overlay`, `'darken`, `'lighten`,
+`'color-dodge`, `'color-burn`, `'hard-light`, `'soft-light`, `'difference`, `'exclusion`,
+`'hue`, `'saturation`, `'color`, `'luminosity`.
 
 ### Convenience Aliases
 
@@ -317,15 +327,11 @@ Zero-argument shorthands for common style modifiers. Use interchangeably with th
 | `(absolute)`        | `(position 'absolute)`             |
 | `(relative)`        | `(position 'relative)`             |
 
----
-
 ## Misc
 
 | Call                     | Description                                            |
 |--------------------------|--------------------------------------------------------|
 | `(string-byte-length S)` | Byte length of a string (not character count).         |
-
----
 
 ## Full Example
 See [dark](templates/dark.scm) or [light](templates/light.scm) templates.

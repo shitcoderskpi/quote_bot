@@ -21,7 +21,7 @@ use crate::config::Config;
 use super::batching::BatchControl;
 use super::metrics::{all_stage_stats, stage_name, window_means};
 use crate::pipeline::{EncodeStage, EncodedJob, QueuedJob, SceneStage};
-use crate::renderer::{RenderContext, RenderedJob, SceneTask};
+use crate::renderer::{RenderContext, RenderedJob, SceneOutput};
 use crate::{compressor, proto};
 use crate::small_string::SmallString;
 
@@ -572,7 +572,7 @@ fn measure_pipeline(
     let total = plan.total();
 
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<QueuedJob>();
-    let (scene_tx, scene_rx) = crossbeam_channel::bounded::<SceneTask>(workers.gpu + 4);
+    let (scene_tx, scene_rx) = crossbeam_channel::bounded::<SceneOutput>(workers.gpu + 4);
     let (render_tx, render_rx) = crossbeam_channel::bounded::<RenderedJob>(workers.encode + 2);
     let (publish_tx, publish_rx) = crossbeam_channel::unbounded::<EncodedJob>();
     let (pixel_recycle_tx, pixel_recycle_rx) = crossbeam_channel::unbounded::<BytesMut>();

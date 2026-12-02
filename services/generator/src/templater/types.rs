@@ -65,17 +65,17 @@ impl SchemeDimension {
         }
     }
 
-    pub fn to_f64(&self) -> f64 {
+    pub fn to_f32(&self) -> f32 {
         match self {
-            SchemeDimension::Length(v) => *v as f64,
-            SchemeDimension::Percent(v) => *v as f64 * 100.0,
+            SchemeDimension::Length(v) => *v,
+            SchemeDimension::Percent(v) => *v * 100.0,
             _ => 0.0,
         }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct SteelColor(pub vello::peniko::Color);
+pub struct SteelColor(pub vello::peniko::color::DynamicColor);
 impl Custom for SteelColor {}
 
 #[derive(Clone, Debug)]
@@ -89,7 +89,7 @@ impl Custom for SteelAngle {}
 #[derive(Clone, Debug)]
 pub struct SteelStop {
     pub offset: f32,
-    pub color: vello::peniko::Color,
+    pub color: vello::peniko::color::DynamicColor,
 }
 impl Custom for SteelStop {}
 
@@ -135,6 +135,7 @@ pub enum StyleMod {
     InsetSide { side: Side, dim: SchemeDimension },
     Opacity(f32),
     Rotate(f64),
+    BlendMode(vello::peniko::Mix),
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +215,7 @@ impl StyleMod {
             }
             StyleMod::Opacity(o) => style.opacity = *o,
             StyleMod::Rotate(r) => style.rotate_deg = *r,
+            StyleMod::BlendMode(m) => style.blend_mode = Some(*m),
         }
     }
 }
@@ -235,6 +237,12 @@ pub enum TextMod {
     Wrap(bool),
     OverflowWrap(parley::OverflowWrap),
     SpoilerStyle(SpoilerStyle),
+    /// Width of the alpha ramp at the edges of a spoiler, in pixels.
+    SpoilerFeather(f32),
+    /// Extra spacing between letters, in pixels.
+    LetterSpacing(f32),
+    /// Baseline shift in pixels; positive moves the text up.
+    BaselineShift(f32),
 }
 
 impl Custom for TextMod {}
@@ -262,6 +270,9 @@ impl TextMod {
             TextMod::Wrap(w) => rich.wrap = *w,
             TextMod::OverflowWrap(ow) => rich.overflow_wrap = *ow,
             TextMod::SpoilerStyle(s) => rich.spoiler_style = *s,
+            TextMod::SpoilerFeather(f) => rich.spoiler_feather = *f,
+            TextMod::LetterSpacing(s) => rich.default_letter_spacing = Some(*s),
+            TextMod::BaselineShift(s) => rich.default_baseline_shift = Some(*s),
             TextMod::LinkBrush(_) | TextMod::CodeFamily(_) | TextMod::CodeBrush(_) => {}
         }
     }
@@ -377,9 +388,9 @@ mod tests {
 
     #[test]
     fn dimension_to_f64() {
-        assert_eq!(SchemeDimension::Length(42.0).to_f64(), 42.0);
-        assert_eq!(SchemeDimension::Percent(0.5).to_f64(), 50.0);
-        assert_eq!(SchemeDimension::Auto.to_f64(), 0.0);
+        assert_eq!(SchemeDimension::Length(42.0).to_f32(), 42.0);
+        assert_eq!(SchemeDimension::Percent(0.5).to_f32(), 50.0);
+        assert_eq!(SchemeDimension::Auto.to_f32(), 0.0);
     }
 
     #[test]fn style_mod_direction() {
@@ -569,8 +580,8 @@ mod tests {
     #[test]
     fn text_mod_color() {
         let mut rt = RichText::plain("x");
-        TextMod::Brush(Paint::solid(Color::WHITE)).apply(&mut rt);
-        assert!(matches!(rt.default_color, Paint::Solid(c) if c == Color::WHITE));
+        TextMod::Brush(Paint::solid(Color::WHITE.into())).apply(&mut rt);
+        assert!(matches!(rt.default_color, Paint::Solid(c) if c == Color::WHITE.into()));
     }
 
     #[test]
@@ -627,9 +638,9 @@ mod tests {
     fn text_mod_link_color_and_code_family_are_noops() {
         let mut rt = RichText::plain("x");
         let before_family = rt.default_family.clone();
-        TextMod::LinkBrush(Paint::solid(Color::WHITE)).apply(&mut rt);
+        TextMod::LinkBrush(Paint::solid(Color::WHITE.into())).apply(&mut rt);
         TextMod::CodeFamily("Fira Code".into()).apply(&mut rt);
-        assert!(matches!(rt.default_color, Paint::Solid(c) if c == Color::BLACK));
+        assert!(matches!(rt.default_color, Paint::Solid(c) if c == Color::BLACK.into()));
         assert_eq!(rt.default_family, before_family);
     }
 
@@ -649,7 +660,7 @@ mod tests {
 
     #[test]
     fn shape_mod_fill() {
-        let m = ShapeMod::Fill(Paint::solid(Color::BLACK));
+        let m = ShapeMod::Fill(Paint::solid(Color::BLACK.into()));
         assert!(matches!(m, ShapeMod::Fill(_)));
     }
 
@@ -657,7 +668,7 @@ mod tests {
     fn shape_mod_stroke() {
         let m = ShapeMod::Stroke(crate::primitives::paint::Stroke {
             width: 2.0,
-            color: Color::BLACK,
+            color: Color::BLACK.into(),
         });
         assert!(matches!(m, ShapeMod::Stroke(_)));
     }

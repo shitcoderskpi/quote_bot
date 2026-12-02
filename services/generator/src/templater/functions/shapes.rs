@@ -28,8 +28,8 @@ fn fn_fill(paint: SteelPaint) -> ShapeMod {
 
 fn fn_stroke(paint: SteelPaint, width: SchemeNumber) -> ShapeMod {
     ShapeMod::Stroke(Stroke { width: width.0, color: match paint.0 {
-        Paint::Solid(c) => c,
-        _ => Color::BLACK,
+        Paint::Solid(c) => c.into(),
+        _ => Color::BLACK.into(),
     }})
 }
 
@@ -39,12 +39,12 @@ fn fn_make_circle(args: SteelVal) -> Result<SteelShapeKind, SteelErr> {
         Ok(SteelShapeKind::new(ShapeKind::Circle))
     } else if list.len() == 1 {
         let d = SchemeDimension::from_steelval(&list[0])?;
-        let v = d.to_f64() as f32;
+        let v = d.to_f32() as f32;
         Ok(SteelShapeKind::with_size(ShapeKind::Circle, v, v))
     } else if list.len() == 2 {
         let w = SchemeDimension::from_steelval(&list[0])?;
         let h = SchemeDimension::from_steelval(&list[1])?;
-        Ok(SteelShapeKind::with_size(ShapeKind::Circle, w.to_f64() as f32, h.to_f64() as f32))
+        Ok(SteelShapeKind::with_size(ShapeKind::Circle, w.to_f32() as f32, h.to_f32() as f32))
     } else {
         Err(SteelErr::new(ErrorKind::BadSyntax,
             format!("circle: expected 0, 1, or 2 arguments, got {}", list.len())
@@ -58,12 +58,12 @@ fn fn_make_rect(args: SteelVal) -> Result<SteelShapeKind, SteelErr> {
         Ok(SteelShapeKind::new(ShapeKind::Rect { corners: Corners::zero() }))
     } else if list.len() == 1 {
         let d = SchemeDimension::from_steelval(&list[0])?;
-        let v = d.to_f64() as f32;
+        let v = d.to_f32() as f32;
         Ok(SteelShapeKind::with_size(ShapeKind::Rect { corners: Corners::zero() }, v, v))
     } else if list.len() == 2 {
         let w = SchemeDimension::from_steelval(&list[0])?;
         let h = SchemeDimension::from_steelval(&list[1])?;
-        Ok(SteelShapeKind::with_size(ShapeKind::Rect { corners: Corners::zero() }, w.to_f64() as f32, h.to_f64() as f32))
+        Ok(SteelShapeKind::with_size(ShapeKind::Rect { corners: Corners::zero() }, w.to_f32() as f32, h.to_f32() as f32))
     } else {
         Err(SteelErr::new(
             ErrorKind::BadSyntax,
@@ -77,8 +77,8 @@ fn fn_make_rounded_rect(args: SteelVal) -> Result<SteelShapeKind, SteelErr> {
 
     if list.len() == 1 {
         let r = SchemeDimension::from_steelval(&list[0])?;
-        let v = r.to_f64();
-        Ok(SteelShapeKind::new(ShapeKind::Rect { corners: Corners::all(v) }))
+        let v = r.to_f32();
+        Ok(SteelShapeKind::new(ShapeKind::Rect { corners: Corners::all(v as f64) }))
     } else if list.len() == 4 {
         let tl = SchemeDimension::from_steelval(&list[0])?;
         let tr = SchemeDimension::from_steelval(&list[1])?;
@@ -86,10 +86,10 @@ fn fn_make_rounded_rect(args: SteelVal) -> Result<SteelShapeKind, SteelErr> {
         let bl = SchemeDimension::from_steelval(&list[3])?;
         Ok(SteelShapeKind::new(ShapeKind::Rect {
             corners: Corners {
-                top_left: tl.to_f64(),
-                top_right: tr.to_f64(),
-                bottom_right: br.to_f64(),
-                bottom_left: bl.to_f64(),
+                top_left: tl.to_f32() as f64,
+                top_right: tr.to_f32() as f64,
+                bottom_right: br.to_f32() as f64,
+                bottom_left: bl.to_f32() as f64,
             },
         }))
     } else {
@@ -108,19 +108,19 @@ mod tests {
 
     #[test]
     fn fill_creates_shape_mod() {
-        let p = SteelPaint(Paint::solid(Color::BLACK));
+        let p = SteelPaint(Paint::solid(Color::BLACK.into()));
         let m = fn_fill(p);
         assert!(matches!(m, ShapeMod::Fill(_)));
     }
 
     #[test]
     fn stroke_creates_shape_mod() {
-        let p = SteelPaint(Paint::solid(Color::WHITE));
-        let m = fn_stroke(p, crate::templater::types::SchemeNumber(3.0));
+        let p = SteelPaint(Paint::solid(Color::WHITE.into()));
+        let m = fn_stroke(p, SchemeNumber(3.0));
         match m {
             ShapeMod::Stroke(s) => {
                 assert_eq!(s.width, 3.0);
-                assert_eq!(s.color, Color::WHITE);
+                assert_eq!(s.color, Color::WHITE.into());
             }
             _ => panic!("Expected Stroke"),
         }
@@ -131,13 +131,12 @@ mod tests {
         let p = SteelPaint(Paint::LinearGradient {
             start: (0.0, 0.0),
             end: (1.0, 1.0),
-            stops: vec![],
+            stops: vec![].into(),
             extend: Default::default(),
-            alpha: 1.0,
         });
-        let m = fn_stroke(p, crate::templater::types::SchemeNumber(1.0));
+        let m = fn_stroke(p, SchemeNumber(1.0));
         match m {
-            ShapeMod::Stroke(s) => assert_eq!(s.color, Color::BLACK),
+            ShapeMod::Stroke(s) => assert_eq!(s.color, Color::BLACK.into()),
             _ => panic!("Expected Stroke"),
         }
     }

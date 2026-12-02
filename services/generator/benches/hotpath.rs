@@ -152,7 +152,7 @@ fn bench_layout_and_render(c: &mut Criterion) {
             let scale = 1.5625_f64;
             b.iter(|| {
                 let mut scene = vello::Scene::new();
-                renderer.render_scaled(&mut scene, &node, root, scale);
+                renderer.render_scaled(&mut scene, &node, root, scale, 0);
                 scene
             })
         });
@@ -242,7 +242,7 @@ fn bench_gpu_roundtrip(c: &mut Criterion) {
         .unwrap();
     let scale = 1.5625_f64; // 150 dpi
     let mut scene = vello::Scene::new();
-    renderer.render_scaled(&mut scene, &node, root_id, scale);
+    renderer.render_scaled(&mut scene, &node, root_id, scale, 0);
     let w = (width * scale).ceil() as u32;
     let h = (height * scale).ceil() as u32;
 

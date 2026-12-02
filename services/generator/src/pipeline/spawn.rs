@@ -8,13 +8,13 @@ use tracing::error;
 use crate::{config, nats_queue, pipeline};
 use crate::pipeline::batching::{recv_batch, BatchControl, Stage};
 use crate::pipeline::{EncodeStage, QueuedJob, SceneStage};
-use crate::renderer::{RenderedJob, SceneTask};
+use crate::renderer::{RenderedJob, SceneOutput};
 
 pub fn spawn_scene_workers(
     count: usize,
     cfg: &Arc<config::Config>,
     job_rx: &Receiver<QueuedJob>,
-    scene_tx: &Sender<SceneTask>,
+    scene_tx: &Sender<SceneOutput>,
     scene_recycle_rx: &Receiver<vello::Scene>,
     batches: &Arc<BatchControl>,
 ) -> std::io::Result<()> {

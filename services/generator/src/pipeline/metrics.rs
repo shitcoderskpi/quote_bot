@@ -26,8 +26,8 @@ const STAGES: &[(&str, &str)] = &[
 ];
 
 /// Cached handles avoid the registry lookup `histogram!(name)` does per call.
-static STAGE_HISTOGRAMS: OnceLock<HashMap<&'static str, ::metrics::Histogram>> = OnceLock::new();
-static BATCH_HISTOGRAMS: OnceLock<HashMap<&'static str, ::metrics::Histogram>> = OnceLock::new();
+static STAGE_HISTOGRAMS: OnceLock<HashMap<&'static str, metrics::Histogram>> = OnceLock::new();
+static BATCH_HISTOGRAMS: OnceLock<HashMap<&'static str, metrics::Histogram>> = OnceLock::new();
 
 struct StageStats {
     /// (sum_ns, count) per stage, indexed like `STAGES`.
@@ -74,8 +74,7 @@ pub fn record_stage_elapsed(stage: &'static str, elapsed: Duration) {
 /// `window_means` to get means over the interval between them.
 pub fn all_stage_stats() -> Vec<(&'static str, u64, u64)> {
     let stats = stage_stats();
-    STAGES
-        .iter()
+    STAGES.iter()
         .zip(&stats.totals)
         .map(|((name, _), (sum, count))| (*name, sum.load(Ordering::Relaxed), count.load(Ordering::Relaxed)))
         .collect()
@@ -112,6 +111,14 @@ pub fn init(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     metrics::describe_counter!("generator_jobs_total", "Jobs processed successfully");
     metrics::describe_counter!("generator_failures_total", "Jobs that failed processing");
+    metrics::describe_counter!(
+        "generator_error_results_total",
+        "Failed jobs reported back to the caller as an error result"
+    );
+    metrics::describe_counter!(
+        "generator_user_errors_total",
+        "Failed jobs caused by the request itself"
+    );
     metrics::describe_gauge!(
         "generator_batch_factor",
         "Current SEDA batching factor for a stage"
@@ -136,8 +143,6 @@ pub fn init(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     metrics_exporter_prometheus::PrometheusBuilder::new()
         .with_http_listener(sock)
-        // Latency stages render as summaries (seconds are not bucketable with
-        // the default ranges), but batch sizes need their own buckets.
         .set_buckets_for_metric(
             metrics_exporter_prometheus::Matcher::Full("generator_stage_batch_size".to_owned()),
             &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0],
@@ -148,7 +153,7 @@ pub fn init(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
     let _ = STAGE_HISTOGRAMS.set(
         STAGES
             .iter()
-            .map(|(name, _)| (*name, ::metrics::histogram!(*name)))
+            .map(|(name, _)| (*name, metrics::histogram!(*name)))
             .collect(),
     );
     let _ = BATCH_HISTOGRAMS.set(
@@ -157,7 +162,7 @@ pub fn init(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
             .map(|name| {
                 (
                     name,
-                    ::metrics::histogram!("generator_stage_batch_size", "stage" => name),
+                    metrics::histogram!("generator_stage_batch_size", "stage" => name),
                 )
             })
             .collect(),

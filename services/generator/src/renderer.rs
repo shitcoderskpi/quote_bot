@@ -1,4 +1,5 @@
 use crate::pipeline::batching::{recv_batch, BatchControl, Stage};
+use crate::pipeline::error::RenderError;
 use crate::pipeline::metrics::{record_batch, record_stage};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::collections::VecDeque;
@@ -37,13 +38,28 @@ impl SceneTask {
 }
 
 /// GPU stage output. Render errors travel as `Err` so a bad frame never
-/// stalls the pipeline; the encode stage counts it as one failure.
+/// stalls the pipeline; the encode stage turns it into an error result.
 pub struct RenderedJob {
     pub width: u32,
     pub height: u32,
-    pub frame: Result<BytesMut, String>,
+    pub frame: Result<BytesMut, RenderError>,
     pub req_id: String,
     pub job_start: Instant,
+}
+
+/// What the scene stage hands to the GPU stage. A scene-stage failure becomes
+/// a `Failed` event that flows through the GPU stage untouched, so the caller
+/// still receives an error result instead of the job vanishing.
+pub enum SceneOutput {
+    Task(SceneTask),
+    Failed(FailedJob),
+}
+
+/// A job that failed before or during rendering, on its way to the publisher.
+pub struct FailedJob {
+    pub req_id: String,
+    pub job_start: Instant,
+    pub error: RenderError,
 }
 
 struct Target {
@@ -81,7 +97,7 @@ struct GpuContext {
 /// the bounded stage queues. Otherwise an internal unbounded pair is used,
 /// addressed through `send_render_task` / `output_receiver`.
 pub struct RenderContext {
-    tx: Sender<SceneTask>,
+    tx: Sender<SceneOutput>,
     out_rx: Receiver<RenderedJob>,
 }
 
@@ -107,11 +123,13 @@ impl RenderContext {
 
     /// Submits a task on the internal channel. Fails when external stage
     /// channels are wired.
+    /// Submits a task on the internal channel. Fails when external stage
+    /// channels are wired.
     pub fn send_render_task(
         &self,
         task: SceneTask,
-    ) -> Result<(), crossbeam_channel::SendError<SceneTask>> {
-        self.tx.send(task)
+    ) -> Result<(), crossbeam_channel::SendError<SceneOutput>> {
+        self.tx.send(SceneOutput::Task(task))
     }
 
     pub fn output_receiver(&self) -> Receiver<RenderedJob> {
@@ -123,13 +141,13 @@ impl RenderContext {
     /// returns consumed scenes to the scene stage.
     pub fn new_configured(
         gpu_workers: usize,
-        scene_rx: Option<Receiver<SceneTask>>,
+        scene_rx: Option<Receiver<SceneOutput>>,
         out_tx: Option<Sender<RenderedJob>>,
         pixel_recycle: Option<Receiver<BytesMut>>,
         scene_recycle: Option<Sender<Scene>>,
         batches: Arc<BatchControl>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let (tx, rx) = unbounded::<SceneTask>();
+        let (tx, rx) = unbounded::<SceneOutput>();
         let (out_tx_internal, out_rx) = unbounded::<RenderedJob>();
         let task_rx = scene_rx.unwrap_or(rx);
         let out = out_tx.unwrap_or(out_tx_internal);
@@ -157,7 +175,7 @@ impl RenderContext {
 
     fn worker(
         mut ctx: GpuContext,
-        rx: Receiver<SceneTask>,
+        rx: Receiver<SceneOutput>,
         out: Sender<RenderedJob>,
         pixel_recycle: Option<Receiver<BytesMut>>,
         scene_recycle: Option<Sender<Scene>>,
@@ -166,17 +184,32 @@ impl RenderContext {
         let mut pixel_pool: SmallVec<[BytesMut; PIXEL_POOL_MAX]> = SmallVec::new();
         while let Some(batch) = recv_batch(&rx, batches.factor(Stage::Gpu)) {
             record_batch(Stage::Gpu.name(), batch.len());
-            let mut tasks: VecDeque<SceneTask> = batch.into();
+            let mut tasks: VecDeque<SceneOutput> = batch.into();
             // One worker submits up to `MAX_IN_FLIGHT` frames before waiting
             // for the oldest, overlapping GPU rendering with CPU readback.
             let mut in_flight: VecDeque<PendingFrame> = VecDeque::new();
             loop {
                 while in_flight.len() < MAX_IN_FLIGHT {
-                    let Some(SceneTask { scene, width, height, req_id, job_start }) =
-                        tasks.pop_front()
-                    else {
-                        break;
+                    let Some(output) = tasks.pop_front() else { break };
+                    let task = match output {
+                        SceneOutput::Task(task) => task,
+                        // Scene-stage failures skip the GPU entirely and travel
+                        // straight to the encode stage as an error result.
+                        SceneOutput::Failed(failed) => {
+                            let job = RenderedJob {
+                                width: 0,
+                                height: 0,
+                                frame: Err(failed.error),
+                                req_id: failed.req_id,
+                                job_start: failed.job_start,
+                            };
+                            if out.send(job).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                     };
+                    let SceneTask { scene, width, height, req_id, job_start } = task;
                     if let Some(recycle) = &pixel_recycle {
                         while let Ok(buf) = recycle.try_recv() {
                             pixel_pool.push(buf);
@@ -319,15 +352,19 @@ impl GpuContext {
         width: u32,
         height: u32,
         pixels: BytesMut,
-    ) -> Result<InFlight, String> {
+    ) -> Result<InFlight, RenderError> {
         let limits = self.device.limits();
         let max_dim = limits.max_texture_dimension_2d;
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
-            return Err(format!("unsupported frame size {width}x{height}"));
+            return Err(RenderError::user(format!(
+                "The quote is too large to render ({width}x{height} at the requested DPI); try a lower DPI"
+            )));
         }
         let padded = (width * 4 + 255) & !255;
         if padded as u64 * height as u64 > limits.max_buffer_size {
-            return Err(format!("frame {width}x{height} exceeds max buffer size"));
+            return Err(RenderError::user(format!(
+                "The quote is too large to render ({width}x{height} at the requested DPI); try a lower DPI"
+            )));
         }
 
         let target = self.take_target(width, height, padded);
@@ -340,7 +377,7 @@ impl GpuContext {
         };
         self.renderer
             .render_to_texture(&self.device, &self.queue, scene, &target.view, &params)
-            .map_err(|e| format!("Failed to render scene to a texture: {e}"))?;
+            .map_err(|e| RenderError::internal(format!("Failed to render scene to a texture: {e}")))?;
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         encoder.copy_texture_to_buffer(
@@ -376,15 +413,15 @@ impl GpuContext {
     /// Waits for a submitted frame and copies its pixels out. The poll is
     /// scoped to the frame's own submission index, so later frames in
     /// flight (or other workers on the same adapter) never delay it.
-    fn complete(&mut self, flight: InFlight) -> Result<BytesMut, String> {
+    fn complete(&mut self, flight: InFlight) -> Result<BytesMut, RenderError> {
         let InFlight { target, width, height, padded, mut pixels, map_rx, submission } = flight;
         self.device
             .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
-            .map_err(|e| format!("Failed to poll on render task: {e}"))?;
+            .map_err(|e| RenderError::internal(format!("Failed to poll on render task: {e}")))?;
         map_rx
             .recv()
-            .map_err(|_| "GPU map_async callback was not invoked".to_owned())?
-            .map_err(|e| format!("GPU buffer map failed: {e}"))?;
+            .map_err(|_| RenderError::internal("GPU map_async callback was not invoked"))?
+            .map_err(|e| RenderError::internal(format!("GPU buffer map failed: {e}")))?;
 
         let row = (width * 4) as usize;
         let needed = row * height as usize;
@@ -394,7 +431,7 @@ impl GpuContext {
             let slice = target.buffer.slice(..);
             let mapped = slice
                 .get_mapped_range()
-                .map_err(|_| "get_mapped_range failed".to_owned())?;
+                .map_err(|_| RenderError::internal("get_mapped_range failed"))?;
             let data: &[u8] = &mapped;
             if padded as usize == row {
                 pixels.extend_from_slice(&data[..needed]);
@@ -419,7 +456,7 @@ impl GpuContext {
 mod tests {
     use super::*;
 
-    fn render(ctx: &RenderContext, scene: Scene, w: u32, h: u32) -> Result<BytesMut, String> {
+    fn render(ctx: &RenderContext, scene: Scene, w: u32, h: u32) -> Result<BytesMut, RenderError> {
         ctx.send_render_task(SceneTask::new(scene, w, h)).expect("GPU stage is gone");
         match ctx.output_receiver().recv() {
             Ok(job) => job.frame,

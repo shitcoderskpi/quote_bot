@@ -29,6 +29,9 @@ pub(super) fn register(engine: &mut Engine) {
     engine.register_fn("underline", || TextMod::Underline);
     engine.register_fn("strikethrough", || TextMod::Strikethrough);
     engine.register_fn("spoiler", fn_spoiler);
+    engine.register_fn("spoiler-feather", fn_spoiler_feather);
+    engine.register_fn("letter-spacing", fn_letter_spacing);
+    engine.register_fn("baseline-shift", fn_baseline_shift);
     engine.register_fn("link-color", fn_link_color);
     engine.register_fn("code-color", fn_code_color);
     engine.register_fn("code-family", fn_code_family);
@@ -127,6 +130,18 @@ fn fn_spoiler(val: SteelVal) -> Result<TextMod, SteelErr> {
     }
 }
 
+fn fn_spoiler_feather(d: SchemeDimension) -> TextMod {
+    TextMod::SpoilerFeather(d.to_f32())
+}
+
+fn fn_letter_spacing(v: SchemeDimension) -> TextMod {
+    TextMod::LetterSpacing(v.to_f32())
+}
+
+fn fn_baseline_shift(v: SchemeDimension) -> TextMod {
+    TextMod::BaselineShift(v.to_f32())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,7 +156,7 @@ mod tests {
 
     #[test]
     fn color_fn() {
-        let m = fn_color(SteelColor(vello::peniko::Color::WHITE).into_steelval().unwrap());
+        let m = fn_color(SteelColor(vello::peniko::Color::WHITE.into()).into_steelval().unwrap());
         assert!(matches!(m, Ok(TextMod::Brush(_))));
     }
 
@@ -183,7 +198,7 @@ mod tests {
 
     #[test]
     fn link_color_fn() {
-        let m = fn_link_color(SteelColor(vello::peniko::Color::WHITE).into_steelval().unwrap());
+        let m = fn_link_color(SteelColor(vello::peniko::Color::WHITE.into()).into_steelval().unwrap());
         assert!(matches!(m, Ok(TextMod::LinkBrush(_))));
     }
 

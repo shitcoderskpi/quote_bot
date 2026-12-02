@@ -119,7 +119,11 @@ fn render_to_pixels(req_bytes: &[u8]) -> Result<(u32, u32, BytesMut), Box<dyn st
 
     let mut templater = Templater::new();
     let executable = templater.compile(template_src("light"))?;
-    let node_tree = templater.render_template(&executable, req)?;
+    let node_tree = templater.render_template(&executable, req.clone())?;
+
+    // The spoiler noise is seeded from the request id, exactly like the
+    // service does, so the snapshot pins the real output.
+    let seed = quote_generator::pipeline::pipeline::seed_for_request(&req.req_id);
 
     let mut renderer = Renderer::new();
     let viewport = Viewport { width: 1.0, height: 1.0 };
@@ -130,7 +134,7 @@ fn render_to_pixels(req_bytes: &[u8]) -> Result<(u32, u32, BytesMut), Box<dyn st
     let scaled_height = (height * scale).ceil() as u32;
 
     let mut scene = Scene::new();
-    renderer.render_scaled(&mut scene, &node_tree, root_id, scale);
+    renderer.render_scaled(&mut scene, &node_tree, root_id, scale, seed);
 
     let render_ctx = RenderContext::new()?;
     render_ctx

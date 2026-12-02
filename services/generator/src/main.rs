@@ -3,7 +3,7 @@ use prost::bytes::BytesMut;
 use quote_generator::pipeline::batching::{self, BatchControl};
 use quote_generator::pipeline::calibration;
 use quote_generator::pipeline::{self, QueuedJob};
-use quote_generator::renderer::{RenderedJob, SceneTask};
+use quote_generator::renderer::{RenderedJob, SceneOutput};
 use quote_generator::{config, renderer};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Scene->GPU and GPU->encode are bounded so finished scenes and multi-MB
     // pixel buffers cannot pile up. The other queues carry small payloads.
     let (job_tx, job_rx) = unbounded::<QueuedJob>();
-    let (scene_tx, scene_rx) = bounded::<SceneTask>(workers.gpu + 4);
+    let (scene_tx, scene_rx) = bounded::<SceneOutput>(workers.gpu + 4);
     let (render_tx, render_rx) = bounded::<RenderedJob>(workers.encode + 2);
     let (publish_tx, publish_rx) = unbounded::<pipeline::EncodedJob>();
     let (recycle_tx, recycle_rx) = bounded::<BytesMut>(workers.scene + 2 * workers.encode + 4);

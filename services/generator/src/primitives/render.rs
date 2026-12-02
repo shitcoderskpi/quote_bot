@@ -1,22 +1,22 @@
 use crate::primitives::Viewport;
 use crate::primitives::node::{Content, Node};
 use crate::primitives::paint::Paint;
-use crate::primitives::spoiler::{spoiler_segments, SpoilerSegment};
-use crate::primitives::text::{Span, SpoilerStyle};
+use crate::primitives::spoiler::{SpoilerSegment, spoiler_segments};
+use crate::primitives::text::{RichText, Span, SpoilerStyle};
 use parley::layout::{Glyph as ParleyGlyph, PositionedLayoutItem};
 use parley::{FontContext, GlyphRun, Layout, LayoutContext, Run};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
-use std::collections::hash_map::DefaultHasher;
+use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use smallvec::SmallVec;
 use taffy::{AvailableSpace, NodeId, Size, TaffyError, TaffyTree};
 use vello::Glyph;
 use vello::Scene;
 use vello::kurbo::{Affine, BezPath, Circle as KCircle, Rect as KRect, RoundedRect, RoundedRectRadii, Shape, Stroke as KStroke};
-use vello::peniko::{BlendMode, Brush, Fill, ImageBrush};
+use vello::peniko::{BlendMode, Brush, Compose, Fill, ImageBrush, Mix};
 
 pub struct Renderer {
     font_cx: FontContext,
@@ -45,7 +45,7 @@ impl Renderer {
     }
 
     pub fn compute_layout(&mut self, node: &Node, viewport: Viewport)
-        -> Result<(f64, f64, NodeId), TaffyError> {
+                          -> Result<(f64, f64, NodeId), TaffyError> {
         self.taffy.clear();
         self.layouts.clear();
         let root_id = self.build_taffy_tree(node);
@@ -124,11 +124,21 @@ impl Renderer {
     }
 
     pub fn render(&mut self, scene: &mut Scene, node: &Node, root_id: NodeId) {
-        self.render_taffy_tree(scene, root_id, node, Affine::IDENTITY);
+        self.render_taffy_tree(scene, root_id, node, Affine::IDENTITY, 0);
     }
 
-    pub fn render_scaled(&mut self, scene: &mut Scene, node: &Node, root_id: NodeId, scale: f64) {
-        self.render_taffy_tree(scene, root_id, node, Affine::scale(scale));
+    /// Renders the tree scaled by `scale`. `seed` makes the spoiler noise
+    /// deterministic per request: the same seed renders the same pattern, a
+    /// different one gives a different pattern.
+    pub fn render_scaled(
+        &mut self,
+        scene: &mut Scene,
+        node: &Node,
+        root_id: NodeId,
+        scale: f64,
+        seed: u64,
+    ) {
+        self.render_taffy_tree(scene, root_id, node, Affine::scale(scale), seed);
     }
 
     fn build_taffy_tree(&mut self, node: &Node) -> NodeId {
@@ -157,7 +167,8 @@ impl Renderer {
         scene: &mut Scene,
         root_id: NodeId,
         root_node: &'a Node,
-        parent_transform: Affine
+        parent_transform: Affine,
+        seed: u64,
     ) {
         const TOLERANCE: f64 = 0.1;
 
@@ -187,14 +198,19 @@ impl Renderer {
             let local = center * rotate * Affine::translate((-w / 2.0, -h / 2.0));
             let transform = parent_transform * local;
 
-            let needs_layer = node.style.clip.is_some() || node.style.opacity < 1.0;
+            let needs_layer = node.style.clip.is_some()
+                || node.style.opacity < 1.0
+                || node.style.blend_mode.is_some();
             if needs_layer {
                 let clip_shape = node.style.clip.as_ref()
                     .map(|c| c.to_kurbo(w, h))
                     .unwrap_or_else(|| KRect::new(0.0, 0.0, w, h).into_path(TOLERANCE));
+                let blend = node.style
+                    .blend_mode
+                    .map_or(BlendMode::default(), |mix| BlendMode::new(mix, Compose::SrcOver));
                 scene.push_layer(
                     Fill::NonZero,
-                    BlendMode::default(),
+                    blend,
                     node.style.opacity,
                     transform,
                     &clip_shape,
@@ -230,10 +246,10 @@ impl Renderer {
                         })
                     });
                     if let Some(layout) = cached {
-                        draw_text_layout(scene, transform, layout, &rich.spans, rich.spoiler_style, &rich.default_color);
+                        draw_text_layout(scene, transform, layout, rich, seed);
                     } else {
                         let text_layout = rich.layout(&mut self.font_cx, &mut self.layout_cx, Some(w));
-                        draw_text_layout(scene, transform, &text_layout, &rich.spans, rich.spoiler_style, &rich.default_color);
+                        draw_text_layout(scene, transform, &text_layout, rich, seed);
                     }
                 }
                 Content::Image { image, clip } => {
@@ -277,50 +293,56 @@ fn cover_fit_transform(image: &ImageBrush, box_w: f64, box_h: f64) -> Affine {
 
 fn draw_text_layout(scene: &mut Scene,
                     transform: Affine,
-                    layout: &parley::Layout<Paint>,
-                    spans: &[Span],
-                    spoiler_style: SpoilerStyle,
-                    default_color: &Paint,
+                    layout: &Layout<Paint>,
+                    rich: &RichText,
+                    seed: u64
 ) {
     let mut pending = SmallVec::<[GlyphRun<Paint>; 8]>::new();
     for line in layout.lines() {
         pending.clear();
-        let mut pending_run_idx: Option<usize> = None;
-
+        let mut pending_run_idx = None;
         for item in line.items() {
             match item {
-                PositionedLayoutItem::GlyphRun(glyph_run) => {
-                    let idx = glyph_run.run().index();
+                PositionedLayoutItem::GlyphRun(gr) => {
+                    let idx = gr.run().index();
                     if pending_run_idx != Some(idx) {
-                        flush(scene, transform, &mut pending, spans, spoiler_style, default_color);
+                        flush(scene, transform, &mut pending, rich, seed);
                         pending_run_idx = Some(idx);
                     }
-                    pending.push(glyph_run);
+                    pending.push(gr);
                 }
                 PositionedLayoutItem::InlineBox(_) => {
-                    flush(scene, transform, &mut pending, spans, spoiler_style, default_color);
+                    flush(scene, transform, &mut pending, rich, seed);
                     pending_run_idx = None;
                 }
             }
         }
-
-        flush(scene, transform, &mut pending, spans, spoiler_style, default_color);
+        flush(scene, transform, &mut pending, rich, seed);
     }
+}
+
+fn real_edges(seg: &SpoilerSegment, tr: &Range<usize>) -> (bool, bool) {
+    (seg.span_range.start >= tr.start, seg.span_range.end <= tr.end)
 }
 
 fn flush(scene: &mut Scene,
          transform: Affine,
          pending: &mut SmallVec<[GlyphRun<Paint>; 8]>,
-         spans: &[Span],
-         spoiler_style: SpoilerStyle,
-         default_color: &Paint) {
+         rich: &RichText,
+         seed: u64,
+) {
     if pending.is_empty() { return; }
+
+    let spans = &rich.spans;
+    let spoiler_style = rich.spoiler_style;
+    let default_color = &rich.default_color;
+    let feather = rich.spoiler_feather;
 
     let run = pending[0].run().clone();
     let run_start_x = pending[0].offset() as f64;
-    let text_range = run.text_range();
+    let tr = run.text_range();
 
-    let segments_all = spoiled_spans(&text_range, spans)
+    let segments_all = spoiled_spans(&tr, spans)
         .map(|spans_iter| spoiler_segments(&run, spans_iter, run_start_x))
         .unwrap_or_default();
 
@@ -332,26 +354,31 @@ fn flush(scene: &mut Scene,
         let hi = segments_all.partition_point(|s| s.start < window_end + 0.5);
         let segments = &segments_all[lo..hi];
 
-        if !segments.is_empty() {
-            match spoiler_style {
-                SpoilerStyle::TgMasked => {
-                    draw_text(scene, transform, &glyph_run, &run, &segments);
-                    draw_spoiler_tg(scene, transform, &glyph_run, &run, &segments, 1.0, default_color);
-                }
-                SpoilerStyle::TgOverlay => {
-                    draw_text(scene, transform, &glyph_run, &run, &[]);
-                    draw_spoiler_tg(scene, transform, &glyph_run, &run, &segments, 0.7, default_color);
-                }
-                SpoilerStyle::Redacted => {
-                    draw_text(scene, transform, &glyph_run, &run, &segments);
-                    draw_spoiler_redacted(scene, transform, &glyph_run, &run, &segments, default_color);
-                }
-                _ => {
-                    draw_text(scene, transform, &glyph_run, &run, &[]);
-                }
+        if segments.is_empty() {
+            draw_text(scene, transform, &glyph_run, &run, &[], None);
+            continue;
+        }
+
+        match spoiler_style {
+            SpoilerStyle::TgMasked => {
+                draw_text(scene, transform, &glyph_run, &run, segments, None);
+                draw_spoiler_tg(scene, transform, &glyph_run, &run, segments, 1.0, default_color, seed, feather, &tr);
             }
-        } else {
-            draw_text(scene, transform, &glyph_run, &run, &[]);
+            SpoilerStyle::TgOverlay => {
+                draw_text(scene, transform, &glyph_run, &run, &[], None);
+                draw_spoiler_tg(scene, transform, &glyph_run, &run, segments, 0.7, default_color, seed, feather, &tr);
+            }
+            SpoilerStyle::Redacted => {
+                draw_text(scene, transform, &glyph_run, &run, segments, None);
+                draw_spoiler_redacted(scene, transform, &glyph_run, &run, segments, default_color, feather, &tr);
+            }
+            SpoilerStyle::Faded => {
+                draw_text(scene, transform, &glyph_run, &run, segments, None);
+                draw_spoiler_faded(scene, transform, &glyph_run, &run, segments, default_color, feather, &tr);
+            }
+            _ => {
+                draw_text(scene, transform, &glyph_run, &run, &[], None);
+            }
         }
     }
 }
@@ -361,6 +388,7 @@ fn draw_text(scene: &mut Scene,
              glyph_run: &GlyphRun<Paint>,
              run: &Run<Paint>,
              segments: &[SpoilerSegment],
+             brush_override: Option<&Brush>,
 ) {
     let mut x = glyph_run.offset() as f64;
     let y = glyph_run.baseline() as f64;
@@ -379,11 +407,21 @@ fn draw_text(scene: &mut Scene,
     let run_width = glyph_run.advance();
     let start_x = glyph_run.offset() as f64;
     let run_height = (run.font_metrics().ascent + run.font_metrics().descent) as f64;
-    let brush = style.brush.to_brush(run_width as f64, run_height);
+    let own;
+    let brush = match brush_override {
+        Some(b) => b,
+        None => {
+            own = style.brush.to_brush(run_width as f64, run_height);
+            &own
+        }
+    };
 
+    let top_y = y - run.font_metrics().ascent as f64;
+    let brush_transform = Affine::translate((start_x, top_y));
 
     scene.draw_glyphs(font)
-        .brush(&brush)
+        .brush(brush)
+        .brush_transform(Some(brush_transform))
         .hint(true)
         .transform(transform)
         .font_size(font_size)
@@ -398,7 +436,7 @@ fn draw_text(scene: &mut Scene,
                 let gy = y - g.y as f64;
                 x += advance;
 
-                if !is_skipped(segments, mid_x){
+                if !is_skipped(segments, mid_x) {
                     Some(Glyph { id: g.id, x: gx as f32, y: gy as f32 })
                 } else {
                     None
@@ -439,13 +477,13 @@ fn draw_line(scene: &mut Scene,
     for seg in segments {
         if curr_x >= end_x { return; }
         if seg.start > curr_x {
-            let rect = vello::kurbo::Rect::new(curr_x, y_pos - size / 2.0, seg.start.min(end_x), y_pos + size / 2.0);
+            let rect = KRect::new(curr_x, y_pos - size / 2.0, seg.start.min(end_x), y_pos + size / 2.0);
             scene.fill(Fill::NonZero, transform, brush, None, &rect);
         }
         curr_x = curr_x.max(seg.end);
     }
     if curr_x < end_x {
-        let rect = vello::kurbo::Rect::new(curr_x, y_pos - size / 2.0, end_x, y_pos + size / 2.0);
+        let rect = KRect::new(curr_x, y_pos - size / 2.0, end_x, y_pos + size / 2.0);
         scene.fill(Fill::NonZero, transform, brush, None, &rect);
     }
 }
@@ -453,6 +491,40 @@ fn draw_line(scene: &mut Scene,
 fn is_skipped(segments: &[SpoilerSegment], x: f64) -> bool {
     let idx = segments.partition_point(|s| s.start <= x);
     idx > 0 && x < segments[idx - 1].end
+}
+
+/// Runs `draw` inside a layer clipped to `clip`, then multiplies the result by
+/// a horizontal alpha mask that fades in/out over `feather` px at the edges of
+/// the box `box_x..box_x + box_w`. Works for any `Paint`, gradients included.
+fn with_edge_fade(
+    scene: &mut Scene,
+    transform: Affine,
+    clip: &KRect,
+    box_x: f64,
+    box_w: f64,
+    feather: f32,
+    (fade_l, fade_r): (bool, bool),
+    draw: impl FnOnce(&mut Scene),
+) {
+    scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, clip);
+    draw(scene);
+
+    if feather > 0.0 && (fade_l || fade_r) {
+        let frac = (feather as f64 / box_w.max(1.0)) as f32;
+        let mask = Paint::horizontal_edge_mask(fade_l, fade_r, frac)
+            .to_brush_in(box_x, clip.y0, box_w.max(1.0), clip.height());
+        scene.push_layer(
+            Fill::NonZero,
+            BlendMode::new(Mix::Normal, Compose::DestIn),
+            1.0,
+            transform,
+            clip,
+        );
+        scene.fill(Fill::NonZero, transform, &mask, None, clip);
+        scene.pop_layer();
+    }
+
+    scene.pop_layer();
 }
 
 fn draw_spoiler_tg(
@@ -463,6 +535,9 @@ fn draw_spoiler_tg(
     segments: &[SpoilerSegment],
     opacity: f32,
     paint: &Paint,
+    seed: u64,
+    feather: f32,
+    tr: &Range<usize>,
 ) {
     const ALPHAS: [f32; 3] = [0.3, 0.6, 1.0];
     let metrics = run.font_metrics();
@@ -474,9 +549,6 @@ fn draw_spoiler_tg(
     let window_start = glyph_run.offset() as f64;
     let window_end = window_start + glyph_run.advance() as f64;
 
-    let mut tiers: [BezPath; 3] = Default::default();
-    let mut clip = BezPath::new();
-
     for seg in segments {
         let w = seg.end - seg.start;
         if w <= 0.0 { continue; }
@@ -485,41 +557,37 @@ fn draw_spoiler_tg(
         let draw_end = seg.end.min(window_end);
         if draw_end <= draw_start { continue; }
 
-        clip.extend(
-            KRect::new(draw_start, top, draw_end, top + h).path_elements(0.1),
-        );
-
+        let mut tiers: [BezPath; 3] = Default::default();
         accumulate_spoiler_particles(
             &mut tiers,
             seg.start, top, w, h,
             draw_start, draw_end,
-            font_size, seed_for(&seg.text_range),
+            font_size, seed_for(seed, &seg.span_range),
         );
 
-        let brush = paint.to_brush(w, h);
-        let brush_tf = Affine::translate((seg.start, top));
+        let brush = paint.to_brush_in(seg.start, top, w, h);
+        let clip = KRect::new(draw_start, top, draw_end, top + h);
 
-        for (path, alpha) in tiers.iter().zip(ALPHAS) {
-            if path.elements().is_empty() { continue; }
-            scene.push_layer(
-                Fill::NonZero,
-                BlendMode::default(),
-                alpha * opacity,
-                transform,
-                &clip,
-            );
-            scene.fill(Fill::NonZero, transform, &brush, Some(brush_tf), path);
-            scene.pop_layer();
-        }
+        with_edge_fade(scene, transform, &clip, seg.start, w, feather, real_edges(seg, tr), |s| {
+            for (path, alpha) in tiers.iter().zip(ALPHAS) {
+                if path.elements().is_empty() { continue; }
+                s.push_layer(Fill::NonZero, BlendMode::default(), alpha * opacity, transform, &clip);
+                s.fill(Fill::NonZero, transform, &brush, None, path);
+                s.pop_layer();
+            }
+        });
     }
 }
+
 fn draw_spoiler_redacted(
     scene: &mut Scene,
     transform: Affine,
     glyph_run: &GlyphRun<Paint>,
     run: &Run<Paint>,
     segments: &[SpoilerSegment],
-    default_color: &Paint,
+    paint: &Paint,
+    feather: f32,
+    tr: &Range<usize>,
 ) {
     let metrics = run.font_metrics();
     let h = (metrics.ascent + metrics.descent) as f64;
@@ -528,7 +596,7 @@ fn draw_spoiler_redacted(
         return;
     }
 
-    let baseline_y = (glyph_run.baseline() - metrics.ascent) as f64;
+    let top = (glyph_run.baseline() - metrics.ascent) as f64;
     let window_start = glyph_run.offset() as f64;
     let window_end = window_start + run_width;
 
@@ -536,32 +604,72 @@ fn draw_spoiler_redacted(
     let radius = (h * 0.2).min(4.0);
 
     for seg in segments {
-        if seg.end - seg.start <= 0.0 {
+        let seg_w = seg.end - seg.start;
+        if seg_w <= 0.0 {
             continue;
         }
 
-        let seg_w = seg.end - seg.start;
         let draw_start = seg.start.max(window_start);
         let draw_end = seg.end.min(window_end);
         if draw_end <= draw_start {
             continue;
         }
 
-        let brush_tf = Affine::translate((seg.start, baseline_y));
         let left_r = if seg.start >= window_start { radius } else { 0.0 };
         let right_r = if seg.end <= window_end { radius } else { 0.0 };
         let radii = RoundedRectRadii::new(left_r, right_r, right_r, left_r);
-        let rect = RoundedRect::new(draw_start, baseline_y, draw_end, baseline_y + h, radii);
-        let brush = default_color.to_brush(seg_w, h);
+        let rect = RoundedRect::new(draw_start, top, draw_end, top + h, radii);
+        let brush = paint.to_brush_in(seg.start, top, seg_w, h);
+        let clip = KRect::new(draw_start, top, draw_end, top + h);
 
-        scene.fill(Fill::NonZero, transform, &brush, Some(brush_tf), &rect);
+        with_edge_fade(scene, transform, &clip, seg.start, seg_w, feather, real_edges(seg, tr), |s| {
+            s.fill(Fill::NonZero, transform, &brush, None, &rect);
+        });
     }
 }
 
-fn seed_for(text_range: &Range<usize>) -> u64 {
+fn draw_spoiler_faded(
+    scene: &mut Scene,
+    transform: Affine,
+    glyph_run: &GlyphRun<Paint>,
+    run: &Run<Paint>,
+    segments: &[SpoilerSegment],
+    paint: &Paint,
+    feather: f32,
+    tr: &Range<usize>,
+) {
+    const FADE_ALPHA: f32 = 0.3;
+    let m = run.font_metrics();
+    let h = (m.ascent + m.descent) as f64;
+    if h <= 0.0 { return; }
+
+    let top = (glyph_run.baseline() - m.ascent) as f64;
+    let ws = glyph_run.offset() as f64;
+    let we = ws + glyph_run.advance() as f64;
+    let faded = paint.multiply_alpha(FADE_ALPHA);
+
+    for seg in segments {
+        let (ds, de) = (seg.start.max(ws), seg.end.min(we));
+        if de <= ds { continue; }
+        let w = seg.end - seg.start;
+
+        let brush = faded.to_brush_in(seg.start, top, w, h);
+        let clip = KRect::new(ds, top, de, top + h);
+
+        with_edge_fade(scene, transform, &clip, seg.start, w, feather, real_edges(seg, tr), |s| {
+            draw_text(s, transform, glyph_run, run, &[], Some(&brush));
+        });
+    }
+}
+
+/// The noise pattern of a spoiler is seeded by the request and the spoiler's
+/// own byte range, so two spoilers in one quote differ while the same quote
+/// always renders the same pattern.
+fn seed_for(base_seed: u64, span_range: &Range<usize>) -> u64 {
     let mut hasher = DefaultHasher::new();
-    text_range.start.hash(&mut hasher);
-    text_range.end.hash(&mut hasher);
+    base_seed.hash(&mut hasher);
+    span_range.start.hash(&mut hasher);
+    span_range.end.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -817,10 +925,10 @@ mod tests {
             style,
             content: Content::Shape {
                 kind: ShapeKind::Rect { corners: Corners::zero() },
-                fill: Some(Paint::solid(Color::BLACK)),
+                fill: Some(Paint::solid(Color::BLACK.into())),
                 stroke: Some(crate::primitives::paint::Stroke {
                     width: 2.0,
-                    color: Color::WHITE,
+                    color: Color::WHITE.into(),
                 }),
             },
         };
@@ -864,7 +972,7 @@ mod tests {
             style,
             content: Content::Shape {
                 kind: ShapeKind::Rect { corners: Corners::zero() },
-                fill: Some(Paint::solid(Color::BLACK)),
+                fill: Some(Paint::solid(Color::BLACK.into())),
                 stroke: None,
             },
         }
@@ -894,5 +1002,18 @@ mod tests {
         let (w, h, _) = renderer.compute_layout(&node, vp()).unwrap();
         assert!((w - 120.0).abs() < epsilon(), "w = {}", w);
         assert!((h - 80.0).abs() < epsilon(), "h = {}", h);
+    }
+
+    #[test]
+    fn spoiler_noise_is_seeded_by_request_and_span() {
+        let span_range = 10..20;
+        let a = seed_for(42, &span_range);
+        let b = seed_for(42, &span_range);
+        let other_request = seed_for(43, &span_range);
+        let other_span = seed_for(42, &(10..21));
+
+        assert_eq!(a, b, "the same request must render the same pattern");
+        assert_ne!(a, other_request, "another request gets another pattern");
+        assert_ne!(a, other_span, "another spoiler gets another pattern");
     }
 }

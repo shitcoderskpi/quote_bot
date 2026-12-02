@@ -8,6 +8,7 @@
 //! `generator::pipeline::pipeline::QueuedJob`.
 pub mod batching;
 pub mod calibration;
+pub mod error;
 pub mod metrics;
 pub mod pipeline;
 pub mod spawn;

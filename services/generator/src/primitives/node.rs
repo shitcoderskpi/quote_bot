@@ -10,6 +10,7 @@ pub struct Style {
     pub rotate_deg: f64,
     pub opacity: f32,
     pub clip: Option<ShapeKind>,
+    pub blend_mode: Option<vello::peniko::Mix>,
 }
 
 impl Default for Style {
@@ -19,6 +20,7 @@ impl Default for Style {
             rotate_deg: 0.0,
             opacity: 1.0,
             clip: None,
+            blend_mode: None,
         }
     }
 }
@@ -99,7 +101,7 @@ mod tests {
     fn shape_constructor_defaults() {
         let node = Node::shape(
             ShapeKind::Rect { corners: Corners::zero() },
-            Some(Paint::solid(vello::peniko::Color::BLACK)),
+            Some(Paint::solid(vello::peniko::Color::BLACK.into())),
         );
         assert!(matches!(node.content, Content::Shape { ref kind, ref fill, ref stroke }
             if matches!(kind, ShapeKind::Rect { .. })
