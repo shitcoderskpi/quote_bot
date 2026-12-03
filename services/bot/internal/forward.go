@@ -37,7 +37,7 @@ func newForwardResolver(b *gotgbot.Bot) *forwardResolver {
 		chats:      map[int64]*gotgbot.ChatFullInfo{},
 		avatars:    map[int64][]byte{},
 		userAvatar: func(userID int64) []byte { return userAvatar(b, userID) },
-		chatInfo:   func(chatID int64) (*gotgbot.ChatFullInfo, error) { return b.GetChat(chatID, nil) },
+		chatInfo:   func(chatID int64) (*gotgbot.ChatFullInfo, error) { return cachedChatInfo(b, chatID) },
 		download:   func(fileID string) []byte { return downloadFile(b, fileID) },
 	}
 }

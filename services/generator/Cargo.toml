@@ -22,6 +22,7 @@ rand = "0.10.4"
 prost = "0.14.6"
 webpx = "0.4.1"
 zune-jpeg = "0.5.15"
+jpeg-encoder = "0.7.1"
 smallvec = "1.16.5"
 metrics = "0.25.1"
 metrics-exporter-prometheus = "0.19.0"
@@ -36,7 +37,6 @@ split-debuginfo = "unpacked"
 opt-level = 3
 
 [dev-dependencies]
-jpeg-encoder = "0.7.1"
 criterion = "0.8.2"
 
 [[bench]]

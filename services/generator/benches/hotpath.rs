@@ -29,7 +29,7 @@ fn msg(username: &str, color_index: i32, sender_index: u32, content: &str, entit
         author: Some(author(username, color_index, sender_index)),
         content: content.to_owned(),
         entities,
-        image: Vec::new(),
+        forward: None,
     }
 }
 

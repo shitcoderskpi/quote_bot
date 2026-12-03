@@ -2,7 +2,7 @@ use crate::config::Config;
 use super::batching::{recv_batch, BatchControl, Stage};
 use super::metrics::{record_batch, record_stage};
 use crate::primitives::{Renderer, Viewport};
-use crate::renderer::{FailedJob, RenderedJob, SceneOutput, SceneTask};
+use crate::renderer::{FailedJob, JobAck, RenderedJob, SceneOutput, SceneTask};
 use crate::pipeline::error::{error_result, FailureKind, RenderError};
 use crate::templater::Templater;
 use crate::{compressor, proto};
@@ -21,6 +21,7 @@ use webpx::{Encoder, Preset, Unstoppable};
 pub struct QueuedJob {
     pub payload: Bytes,
     pub job_start: Instant,
+    pub ack: Option<JobAck>,
 }
 
 /// A stable hash of the request id, used to seed the spoiler noise. FNV-1a
@@ -38,6 +39,15 @@ pub fn seed_for_request(req_id: &str) -> u64 {
 pub struct EncodedJob {
     pub payload: Bytes,
     pub job_start: Instant,
+    pub ack: Option<JobAck>,
+    pub dead_letter: bool,
+}
+
+struct ProcessFailure {
+    req_id: String,
+    job_start: Instant,
+    error: RenderError,
+    ack: Option<JobAck>,
 }
 
 /// Encodes pixels as lossless WebP, wraps them in a `ResultImage` and
@@ -122,14 +132,17 @@ impl SceneStage {
         while let Some(batch) = recv_batch(&job_rx, batches.factor(Stage::Scene)) {
             record_batch(Stage::Scene.name(), batch.len());
             for job in batch {
-                let req_id = self.peek_req_id(&job);
-                let job_start = job.job_start;
                 let output = match self.process_one(job) {
                     Ok(task) => SceneOutput::Task(task),
-                    Err(e) => {
+                    Err(failure) => {
                         metrics::counter!("generator_failures_total").increment(1);
-                        error!("Job {} failed: {}", req_id, e);
-                        SceneOutput::Failed(FailedJob { req_id, job_start, error: e })
+                        error!("Job {} failed: {}", failure.req_id, failure.error);
+                        SceneOutput::Failed(FailedJob {
+                            req_id: failure.req_id,
+                            job_start: failure.job_start,
+                            error: failure.error,
+                            ack: failure.ack,
+                        })
                     }
                 };
                 if scene_tx.send(output).is_err() {
@@ -140,60 +153,77 @@ impl SceneStage {
         }
     }
 
-    /// Reads the request id out of a queued job without consuming it, so a
-    /// failed job can still be reported to the caller.
-    fn peek_req_id(&mut self, job: &QueuedJob) -> String {
+    fn process_one(&mut self, job: QueuedJob) -> Result<SceneTask, ProcessFailure> {
         use prost::Message;
-        self.decompressed.clear();
-        if compressor::decompress(job.payload.as_ref(), &mut self.decompressed).is_err() {
-            return String::new();
-        }
-        proto::quote::QuoteRequest::decode(&self.decompressed[..])
-            .map(|req| req.req_id)
-            .unwrap_or_default()
-    }
-
-    fn process_one(&mut self, job: QueuedJob) -> Result<SceneTask, RenderError> {
-        use prost::Message;
-        let QueuedJob { payload, job_start } = job;
+        let QueuedJob { payload, job_start, ack } = job;
+        let req_id_hint = ack.as_ref().map(|source| source.req_id.clone()).unwrap_or_default();
         self.decompressed.clear();
 
         let t = Instant::now();
-        compressor::decompress(payload.as_ref(), &mut self.decompressed)
-            .map_err(|e| RenderError::internal(format!("decompress failed: {e}")))?;
+        if let Err(e) = compressor::decompress(payload.as_ref(), &mut self.decompressed) {
+            return Err(ProcessFailure {
+                req_id: req_id_hint,
+                job_start,
+                error: RenderError::internal(format!("decompress failed: {e}")),
+                ack,
+            });
+        }
         record_stage("gen_decompress", t);
 
         let t = Instant::now();
-        let mut req = proto::quote::QuoteRequest::decode(&self.decompressed[..])
-            .map_err(|e| RenderError::internal(format!("request decode failed: {e}")))?;
+        let mut req = match proto::quote::QuoteRequest::decode(&self.decompressed[..]) {
+            Ok(req) => req,
+            Err(e) => return Err(ProcessFailure {
+                req_id: req_id_hint,
+                job_start,
+                error: RenderError::internal(format!("request decode failed: {e}")),
+                ack,
+            }),
+        };
         record_stage("gen_decode", t);
 
         let req_id = std::mem::take(&mut req.req_id);
         let seed = seed_for_request(&req_id);
-
         let dpi = req.dpi.unwrap_or(self.cfg.dpi as u32) as f64;
         let theme = if req.theme.is_empty() { "light" } else { &req.theme };
-
-        let executable = self.themes.get(theme).ok_or_else(|| {
-            RenderError::user(format!("Unknown theme \"{theme}\""))
-        })?;
+        let executable = match self.themes.get(theme) {
+            Some(executable) => executable,
+            None => return Err(ProcessFailure {
+                req_id,
+                job_start,
+                error: RenderError::user(format!("Unknown theme \"{theme}\"")),
+                ack,
+            }),
+        };
 
         let t = Instant::now();
-        let node_tree = self.templater.render_template(executable, req)
-            .map_err(|e| RenderError::internal(format!("template rendering failed: {e}")))?;
+        let node_tree = match self.templater.render_template(executable, req) {
+            Ok(node_tree) => node_tree,
+            Err(e) => return Err(ProcessFailure {
+                req_id,
+                job_start,
+                error: RenderError::internal(format!("template rendering failed: {e}")),
+                ack,
+            }),
+        };
         record_stage("gen_template", t);
 
         let viewport = Viewport { width: 1.0, height: 1.0 };
-
         let t = Instant::now();
-        let (width, height, root_id) = self.renderer.compute_layout(&node_tree, viewport)
-            .map_err(|e| RenderError::internal(format!("layout failed: {e}")))?;
+        let (width, height, root_id) = match self.renderer.compute_layout(&node_tree, viewport) {
+            Ok(layout) => layout,
+            Err(e) => return Err(ProcessFailure {
+                req_id,
+                job_start,
+                error: RenderError::internal(format!("layout failed: {e}")),
+                ack,
+            }),
+        };
         record_stage("gen_layout", t);
 
         let scale = dpi / 96.0;
         let scaled_width = (width * scale).ceil() as u32;
         let scaled_height = (height * scale).ceil() as u32;
-
         let mut scene = self.scene
             .take()
             .or_else(|| self.scene_recycle.as_ref().and_then(|r| r.try_recv().ok()))
@@ -210,6 +240,7 @@ impl SceneStage {
             height: scaled_height,
             req_id,
             job_start,
+            ack,
         })
     }
 }
@@ -234,22 +265,22 @@ impl EncodeStage {
         while let Some(batch) = recv_batch(&render_rx, batches.factor(Stage::Encode)) {
             record_batch(Stage::Encode.name(), batch.len());
             for job in batch {
-                let RenderedJob { width: w, height: h, frame, req_id, job_start } = job;
+                let RenderedJob { width: w, height: h, frame, req_id, job_start, ack, dead_letter } = job;
                 let pixels = match frame {
                     Ok(pixels) => pixels,
                     Err(e) => {
                         metrics::counter!("generator_failures_total").increment(1);
                         error!("Render failed for {}: {}", req_id, e);
-                        if let Err(err) = self.publish_error(req_id, &e, job_start, &publish_tx) {
+                        if let Err(err) = self.publish_error(req_id, &e, job_start, ack, dead_letter, &publish_tx) {
                             error!("{}", err);
                             return;
                         }
                         continue;
                     }
                 };
-                match encode_and_compress(w, h, &pixels, req_id, &mut self.pb_buf, &mut self.scratch) {
+                match encode_and_compress(w, h, &pixels, req_id.clone(), &mut self.pb_buf, &mut self.scratch) {
                     Ok(payload) => {
-                        if let Err(e) = publish_tx.send(EncodedJob { payload, job_start }) {
+                        if let Err(e) = publish_tx.send(EncodedJob { payload, job_start, ack, dead_letter }) {
                             error!("Publish channel closed, stopping encode worker: {}", e);
                             return;
                         }
@@ -257,6 +288,11 @@ impl EncodeStage {
                     Err(e) => {
                         metrics::counter!("generator_failures_total").increment(1);
                         error!("Job failed: {}", e);
+                        let error = RenderError::internal(format!("encoding failed: {e}"));
+                        if let Err(err) = self.publish_error(req_id, &error, job_start, ack, true, &publish_tx) {
+                            error!("{}", err);
+                            return;
+                        }
                     }
                 }
                 let _ = recycle_tx.try_send(pixels);
@@ -271,6 +307,8 @@ impl EncodeStage {
         req_id: String,
         error: &RenderError,
         job_start: Instant,
+        ack: Option<JobAck>,
+        dead_letter: bool,
         publish_tx: &Sender<EncodedJob>,
     ) -> Result<(), String> {
         metrics::counter!("generator_error_results_total").increment(1);
@@ -292,7 +330,7 @@ impl EncodeStage {
             .map_err(|e| format!("Failed to compress error result: {e}"))?;
         let payload = Bytes::copy_from_slice(&self.scratch[..n]);
         publish_tx
-            .send(EncodedJob { payload, job_start })
+            .send(EncodedJob { payload, job_start, ack, dead_letter })
             .map_err(|e| format!("Publish channel closed: {e}"))
     }
 }
@@ -430,6 +468,8 @@ mod tests {
                 frame: Err(RenderError::user("Unknown theme \"neon\"")),
                 req_id: "req-err-1".to_owned(),
                 job_start: Instant::now(),
+                ack: None,
+                dead_letter: false,
             })
             .unwrap();
         drop(render_tx);
@@ -465,6 +505,8 @@ mod tests {
                 frame: Err(RenderError::internal("device lost: secret detail")),
                 req_id: "req-err-2".to_owned(),
                 job_start: Instant::now(),
+                ack: None,
+                dead_letter: false,
             })
             .unwrap();
         drop(render_tx);

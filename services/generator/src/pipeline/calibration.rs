@@ -479,13 +479,33 @@ fn mark_suspect(path: &str) {
 fn synthetic_payloads() -> Vec<Bytes> {
     use prost::Message;
 
-    fn author(username: &str, color_index: i32, sender_index: u32) -> proto::quote::Author {
+    fn synthetic_avatar() -> Vec<u8> {
+        let width = 32u16;
+        let height = 32u16;
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 3);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push((x * 7 + y * 3) as u8);
+                pixels.push((x * 3 + y * 7) as u8);
+                pixels.push((x + y) as u8);
+            }
+        }
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 85)
+            .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
+            .expect("encode synthetic avatar");
+        out
+    }
+    let avatar = synthetic_avatar();
+
+    fn author(username: &str, color_index: i32, sender_index: u32, image: Vec<u8>) -> proto::quote::Author {
         proto::quote::Author {
             sender_index,
             color_index,
             username: username.to_owned(),
             user_status: None,
             user_role: Some("member".to_owned()),
+            image,
             ..Default::default()
         }
     }
@@ -498,9 +518,10 @@ fn synthetic_payloads() -> Vec<Bytes> {
         sender_index: u32,
         content: &str,
         entities: Vec<proto::quote::Entity>,
+        image: Vec<u8>,
     ) -> proto::quote::QuoteMessage {
         proto::quote::QuoteMessage {
-            author: Some(author(username, color_index, sender_index)),
+            author: Some(author(username, color_index, sender_index, image)),
             content: content.to_owned(),
             entities,
             ..Default::default()
@@ -532,10 +553,18 @@ fn synthetic_payloads() -> Vec<Bytes> {
             entity("mention", 30, 7),
             entity("custom_emoji", 38, 5),
         ],
+        avatar.clone(),
     )]);
-    let basic = request(vec![msg("Test User", 3, 0, "Hello, this is a test message!", vec![])]);
+    let basic = request(vec![msg(
+        "Test User",
+        3,
+        0,
+        "Hello, this is a test message!",
+        vec![],
+        avatar.clone(),
+    )]);
     let multi_long = request(vec![
-        msg("Verbose User", 6, 0, "Short one", vec![]),
+        msg("Verbose User", 6, 0, "Short one", vec![], avatar.clone()),
         msg(
             "Verbose User",
             6,
@@ -544,6 +573,7 @@ fn synthetic_payloads() -> Vec<Bytes> {
              This is a much longer message to test word wrapping inside a group. \
              This is a much longer message to test word wrapping inside a group.",
             vec![],
+            avatar,
         ),
     ]);
 
@@ -662,7 +692,11 @@ fn measure_pipeline(
     drop(scene_recycle_rx);
 
     for i in 0..total {
-        let job = QueuedJob { payload: payloads[i % payloads.len()].clone(), job_start: Instant::now() };
+        let job = QueuedJob {
+            payload: payloads[i % payloads.len()].clone(),
+            job_start: Instant::now(),
+            ack: None,
+        };
         if job_tx.send(job).is_err() {
             return Err("scene stage died during feed".into());
         }
@@ -1337,6 +1371,24 @@ mod tests {
 
     fn open_limits() -> Limits {
         Limits { scene: (1, 8), gpu: (1, 8), encode: (1, 8), core_budget: usize::MAX }
+    }
+
+    #[test]
+    fn synthetic_payloads_include_realistic_avatars() {
+        use prost::Message;
+        let payloads = synthetic_payloads();
+        assert!(!payloads.is_empty());
+        let mut raw = prost::bytes::BytesMut::new();
+        compressor::decompress(payloads[0].as_ref(), &mut raw).expect("decompress synthetic request");
+        let req = proto::quote::QuoteRequest::decode(&raw[..]).expect("decode synthetic request");
+        let image = req.messages[0]
+            .author
+            .as_ref()
+            .expect("author")
+            .image
+            .clone();
+        assert!(image.len() > 16, "avatar payload should not be empty");
+        assert_eq!(&image[..2], &[0xff, 0xd8], "avatar should be a JPEG");
     }
 
     fn far() -> Instant {

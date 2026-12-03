@@ -3,7 +3,6 @@ package bot
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"html"
 	"log"
@@ -26,15 +25,12 @@ import (
 
 var avatarClient = &http.Client{Timeout: 10 * time.Second}
 
-// Metadata ties a generated result back to the Telegram message that asked for
-// it. Results no longer carry chat/message ids, so req_id is the only lookup
-// key available when a result comes back from the generator.
 type Metadata struct {
 	ID         string
 	ChatID     int64
 	MessageID  int64
 	EnqueuedAt time.Time
-	done       chan error
+	ExpiresAt  time.Time
 }
 
 type metadataStore struct {
@@ -57,6 +53,7 @@ var zstdEncoder = func() *zstd.Encoder {
 
 func (s *metadataStore) add(m *Metadata) {
 	s.mu.Lock()
+	s.pruneLocked(time.Now())
 	s.items[m.ID] = m
 	s.mu.Unlock()
 }
@@ -65,10 +62,22 @@ func (s *metadataStore) take(id string) (*Metadata, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.items[id]
+	if ok && time.Now().After(m.ExpiresAt) {
+		delete(s.items, id)
+		return nil, false
+	}
 	if ok {
 		delete(s.items, id)
 	}
 	return m, ok
+}
+
+func (s *metadataStore) pruneLocked(now time.Time) {
+	for id, m := range s.items {
+		if now.After(m.ExpiresAt) {
+			delete(s.items, id)
+		}
+	}
 }
 
 func (s *metadataStore) remove(id string) {
@@ -76,8 +85,6 @@ func (s *metadataStore) remove(id string) {
 	delete(s.items, id)
 	s.mu.Unlock()
 }
-
-type senderIndexer map[int64]uint32
 
 const botAPIDataDir = "/data"
 
@@ -92,15 +99,6 @@ func readLocalFile(token, filePath string) ([]byte, bool) {
 		return nil, false
 	}
 	return data, true
-}
-
-func (s senderIndexer) of(userID int64) uint32 {
-	if idx, ok := s[userID]; ok {
-		return idx
-	}
-	idx := uint32(len(s))
-	s[userID] = idx
-	return idx
 }
 
 func startHandler(b *gotgbot.Bot, ctx *ext.Context) error {
@@ -124,6 +122,15 @@ func optionalUint32(v *int) *uint32 {
 }
 
 func userAvatar(b *gotgbot.Bot, userID int64) []byte {
+	if data, ok := userAvatarCache.get(userID); ok {
+		return data
+	}
+	data := fetchUserAvatar(b, userID)
+	userAvatarCache.put(userID, data)
+	return data
+}
+
+func fetchUserAvatar(b *gotgbot.Bot, userID int64) []byte {
 	photos, err := b.GetUserProfilePhotos(userID, &gotgbot.GetUserProfilePhotosOpts{Limit: 1})
 	if err != nil {
 		log.Printf("Failed to get profile photos for user %d: %v", userID, err)
@@ -246,35 +253,31 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 
 		compressedData := zstdEncoder.EncodeAll(pbData, make([]byte, 0, zstdEncoder.MaxEncodedSize(len(pbData))))
 
+		now := time.Now()
 		meta := &Metadata{
 			ID:         quoteReq.ReqId,
 			ChatID:     reply.Chat.Id,
 			MessageID:  reply.MessageId,
-			EnqueuedAt: time.Now(),
-			done:       make(chan error, 1),
+			EnqueuedAt: now,
+			ExpiresAt:  now.Add(2 * time.Minute),
 		}
 		requestMetadata.add(meta)
-		defer requestMetadata.remove(meta.ID)
 
-		jobCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-
-		err = queue.Enqueue(jobCtx, "generate:jobs", compressedData)
+		jobCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err = queue.Enqueue(jobCtx, "generate:jobs", compressedData, quoteReq.ReqId)
+		cancel()
 		if err != nil {
+			requestMetadata.remove(meta.ID)
 			log.Printf("Failed to enqueue job: %v", err)
-			return err
+			_, _ = msg.Reply(b, "Failed to enqueue quote generation job", nil)
+			return nil
 		}
 
-		select {
-		case err := <-meta.done:
-			if err != nil {
-				log.Printf("Quote %s failed: %v", meta.ID, err)
-			}
-		case <-jobCtx.Done():
-			if errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
+		time.AfterFunc(time.Until(meta.ExpiresAt), func() {
+			if _, ok := requestMetadata.take(meta.ID); ok {
 				_, _ = msg.Reply(b, "Quote generation timed out", nil)
 			}
-		}
+		})
 
 		return nil
 	}
@@ -328,7 +331,9 @@ func consumeResults(ctx context.Context, queue Queue, b *gotgbot.Bot, store *met
 		t0 := time.Now()
 		err = deliverResult(b, meta, &resultImg)
 		log.Printf("\x1b[37;41mTTR: queue+generate %v, telegram send %v \x1b[0m", queueRT, time.Since(t0))
-		meta.done <- err
+		if err != nil {
+			log.Printf("Quote %s delivery failed: %v", meta.ID, err)
+		}
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"time"
 
 	"github.com/PaulSonOfLars/gotgbot/v2"
 )
@@ -17,6 +18,12 @@ type ForkUser struct {
 	gotgbot.User
 	EmojiStatusCustomEmojiId string `json:"emoji_status_custom_emoji_id,omitempty"`
 }
+
+var (
+	userAvatarCache = newBoundedCache[int64, []byte](512, 15*time.Minute)
+	chatInfoCache   = newBoundedCache[int64, *gotgbot.ChatFullInfo](256, 15*time.Minute)
+	fileCache       = newBoundedCache[string, []byte](512, 15*time.Minute)
+)
 
 type sender struct {
 	index  uint32
@@ -83,6 +90,16 @@ func (c *senderCache) get(u *gotgbot.User, tag string) *sender {
 }
 
 func downloadFile(b *gotgbot.Bot, fileID string) []byte {
+	key := b.Token + ":" + fileID
+	if data, ok := fileCache.get(key); ok {
+		return data
+	}
+	data := fetchDownloadFile(b, fileID)
+	fileCache.put(key, data)
+	return data
+}
+
+func fetchDownloadFile(b *gotgbot.Bot, fileID string) []byte {
 	file, err := b.GetFile(fileID, nil)
 	if err != nil {
 		log.Printf("Failed to get file %s: %v", fileID, err)
@@ -116,6 +133,18 @@ func downloadFile(b *gotgbot.Bot, fileID string) []byte {
 		return nil
 	}
 	return data.Bytes()
+}
+
+func cachedChatInfo(b *gotgbot.Bot, chatID int64) (*gotgbot.ChatFullInfo, error) {
+	if info, ok := chatInfoCache.get(chatID); ok {
+		return info, nil
+	}
+	info, err := b.GetChat(chatID, nil)
+	if err != nil {
+		return nil, err
+	}
+	chatInfoCache.put(chatID, info)
+	return info, nil
 }
 
 func messageText(m *gotgbot.Message) (string, []gotgbot.MessageEntity) {

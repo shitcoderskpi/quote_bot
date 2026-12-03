@@ -8,7 +8,8 @@ use tracing::error;
 use crate::{config, nats_queue, pipeline};
 use crate::pipeline::batching::{recv_batch, BatchControl, Stage};
 use crate::pipeline::{EncodeStage, QueuedJob, SceneStage};
-use crate::renderer::{RenderedJob, SceneOutput};
+use crate::renderer::{JobAck, RenderedJob, SceneOutput};
+use async_nats::jetstream::AckKind;
 
 pub fn spawn_scene_workers(
     count: usize,
@@ -94,6 +95,29 @@ pub fn spawn_publishers(
                             pipeline::metrics::record_stage_elapsed("gen_enqueue", per_job);
                             match res {
                                 Ok(()) => {
+                                    let mut dead_letter_ok = true;
+                                    if encoded.dead_letter {
+                                        if let Some(source) = encoded.ack.as_ref() {
+                                            if let Err(e) = handle.block_on(queue.enqueue(
+                                                cfg.dead_letter_queue.as_str(),
+                                                source.payload.clone(),
+                                            )) {
+                                                error!("Failed to enqueue dead-letter job: {}", e);
+                                                dead_letter_ok = false;
+                                            }
+                                        }
+                                    }
+                                    if let Some(source) = encoded.ack {
+                                        if dead_letter_ok {
+                                            if let Err(e) = handle.block_on(async { source.acker.ack().await }) {
+                                                error!("Failed to acknowledge completed job: {}", e);
+                                            }
+                                        } else {
+                                            let _ = handle.block_on(async {
+                                                source.acker.ack_with(AckKind::Nak(Some(Duration::from_secs(5)))).await
+                                            });
+                                        }
+                                    }
                                     pipeline::metrics::record_stage("gen_job_total", encoded.job_start);
                                     metrics::counter!("generator_jobs_total").increment(1);
                                     jobs_published.fetch_add(1, Ordering::Relaxed);
@@ -101,6 +125,11 @@ pub fn spawn_publishers(
                                 Err(e) => {
                                     metrics::counter!("generator_failures_total").increment(1);
                                     error!("Failed to enqueue result: {}", e);
+                                    if let Some(source) = encoded.ack {
+                                        let _ = handle.block_on(async {
+                                            source.acker.ack_with(AckKind::Nak(Some(Duration::from_secs(5)))).await
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -130,8 +159,17 @@ pub fn spawn_dequeue(
             match queue.dequeue_batch(cfg.queue_name.as_str(), cfg.batch_max).await {
                 Ok(payloads) if !payloads.is_empty() => {
                     let job_start = Instant::now();
-                    for payload in payloads {
-                        if job_tx.send(QueuedJob { payload, job_start }).is_err() {
+                    for incoming in payloads {
+                        let job = QueuedJob {
+                            payload: incoming.payload.clone(),
+                            job_start,
+                            ack: Some(JobAck {
+                                payload: incoming.payload,
+                                req_id: incoming.req_id,
+                                acker: incoming.acker,
+                            }),
+                        };
+                        if job_tx.send(job).is_err() {
                             return;
                         }
                     }

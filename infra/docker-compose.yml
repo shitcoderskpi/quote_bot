@@ -8,9 +8,9 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
-    ports:
-      - "4222:4222"
-      - "8222:8222"
+    expose:
+      - "4222"
+      - "8222"
     networks:
       - monitoring
   telegram-bot-api:
@@ -31,9 +31,9 @@ services:
       - TELEGRAM_MAX_PENDING_UPDATES=10000
     volumes:
       - telegram-bot-api-data:/data
-    ports:
-      - "8081:8081"
-      - "8082:8082"
+    expose:
+      - "8081"
+      - "8082"
     restart: unless-stopped
 
   bot:
@@ -55,8 +55,6 @@ services:
       - NATS_URL=nats://nats:4222
       - LOG_LVL
       - LOG_PATH
-    ports:
-      - "8000:8000"
     volumes:
       - ../services/logs:/app/logs
       - telegram-bot-api-data:/data:ro
@@ -78,6 +76,7 @@ services:
       - TEMPLATE
       - DPI
       - CALIBRATION_FILE
+      - DEAD_LETTER_QUEUE=generate:deadletter
       - METRICS_ADDR=0.0.0.0:9100
       - ENCODE_WORKERS
       - GPU_WORKERS

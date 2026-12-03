@@ -1,10 +1,18 @@
 use std::collections::HashMap;
+use std::time::Duration;
 use async_nats::jetstream::context::CreateStreamError;
+use async_nats::jetstream::message::Acker;
 use async_nats::jetstream::{self, consumer::PullConsumer, consumer::pull::Config as PullConsumerConfig, stream::Config as StreamConfig};
 use async_nats::{ConnectError, Subject};
 use async_nats::jetstream::stream::Stream;
 use futures_util::StreamExt;
 use prost::bytes::Bytes;
+
+pub struct IncomingJob {
+    pub payload: Bytes,
+    pub req_id: String,
+    pub acker: Acker,
+}
 
 pub struct NatsQueue {
     js: jetstream::Context,
@@ -28,23 +36,28 @@ impl NatsQueue {
             .get_or_create_stream(StreamConfig {
                 name: queue.to_string(),
                 subjects: vec![queue.to_string()],
+                max_messages: 10_000,
+                max_bytes: 256 * 1024 * 1024,
+                max_age: Duration::from_secs(10 * 60),
+                discard: jetstream::stream::DiscardPolicy::Old,
+                storage: jetstream::stream::StorageType::File,
                 ..Default::default()
             })
             .await
     }
 
-    pub async fn dequeue(&mut self, queue: &str) -> Result<Option<Bytes>, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn dequeue(&mut self, queue: &str) -> Result<Option<IncomingJob>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(self.dequeue_batch(queue, 1).await?.into_iter().next())
     }
 
     /// Fetches up to `max` currently available messages. `fetch()` uses
     /// no-wait semantics, so this returns a partial batch instead of waiting
-    /// for the queue to fill.
+    /// for the queue to fill. Messages are not acknowledged here.
     pub async fn dequeue_batch(
         &mut self,
         queue: &str,
         max: usize,
-    ) -> Result<Vec<Bytes>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Vec<IncomingJob>, Box<dyn std::error::Error + Send + Sync>> {
         if !self.consumers.contains_key(queue) {
             let stream = self.ensure_stream(queue).await?;
             let name = format!("generator-consumer-{}", queue);
@@ -54,6 +67,9 @@ impl NatsQueue {
                     PullConsumerConfig {
                         durable_name: Some(name.clone()),
                         ack_policy: jetstream::consumer::AckPolicy::Explicit,
+                        ack_wait: Duration::from_secs(120),
+                        max_ack_pending: 1_000,
+                        max_deliver: 5,
                         ..Default::default()
                     },
                 )
@@ -67,8 +83,14 @@ impl NatsQueue {
         let mut payloads = Vec::with_capacity(max);
         while let Some(msg_res) = messages.next().await {
             let msg = msg_res?;
-            msg.ack().await?;
-            payloads.push(msg.payload.clone());
+            let (message, acker) = msg.split();
+            let req_id = message
+                .headers
+                .as_ref()
+                .and_then(|headers| headers.get(async_nats::header::NATS_MESSAGE_ID))
+                .map(|value| value.as_str().to_owned())
+                .unwrap_or_default();
+            payloads.push(IncomingJob { payload: message.payload, req_id, acker });
         }
         Ok(payloads)
     }

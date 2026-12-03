@@ -7,6 +7,7 @@ pub struct Config {
     pub nats_url: SmallString,
     pub queue_name: SmallString,
     pub results_queue: SmallString,
+    pub dead_letter_queue: SmallString,
     pub templates_dir: SmallString,
     pub dpi: f32,
     pub metrics_addr: SmallString,
@@ -25,8 +26,9 @@ impl Config {
         let nats_url = env::var("NATS_URL").unwrap_or("nats://127.0.0.1:4222".to_string());
 
         let queue_name = env::var("QUEUE_NAME").unwrap_or("generate:jobs".to_string());
-
         let results_queue = env::var("RESULTS_QUEUE").unwrap_or("generate:results".to_string());
+        let dead_letter_queue = env::var("DEAD_LETTER_QUEUE").unwrap_or("generate:deadletter".to_string());
+
         let templates_dir = env::var("TEMPLATE").unwrap_or("templates/".to_string());
 
         let md = std::fs::metadata(&templates_dir)
@@ -76,6 +78,7 @@ impl Config {
             nats_url: nats_url.into(),
             queue_name: queue_name.into(),
             results_queue: results_queue.into(),
+            dead_letter_queue: dead_letter_queue.into(),
             templates_dir: templates_dir.into(),
             dpi,
             metrics_addr: metrics_addr.into(),

@@ -88,6 +88,7 @@ All generator variables are optional; defaults in parentheses.
 | `NATS_URL`         | NATS endpoint (`nats://127.0.0.1:4222`).                                                        |
 | `QUEUE_NAME`       | Incoming job stream (`generate:jobs`).                                                          |
 | `RESULTS_QUEUE`    | Outgoing result stream (`generate:results`).                                                    |
+| `DEAD_LETTER_QUEUE`| Stream retaining requests that produced terminal render errors (`generate:deadletter`).        |
 | `TEMPLATE`         | Template directory (`templates/`). Must exist; validated at startup.                            |
 | `DPI`              | Default DPI for requests without one (`300`).                                                   |
 | `METRICS_ADDR`     | Prometheus endpoint (`127.0.0.1:9100`; empty disables).                                         |
@@ -107,6 +108,9 @@ coordinate descent and caches the winner keyed by a hardware fingerprint - later
 instantly. `SCENE_WORKERS`/`GPU_WORKERS`/`ENCODE_WORKERS` only provide the static defaults used
 when calibration is off, unavailable or fails; a calibration result always wins. A drift monitor
 invalidates the cache if live throughput stops matching the calibrated expectation.
+
+Incoming jobs are acknowledged only after their result has been published successfully. Terminal
+render failures are also copied to the bounded dead-letter stream before the job is acknowledged.
 
 Each stage pulls a SEDA batch from its incoming queue. A rate-driven batching controller samples
 per-stage output, probes the factor up and down around the throughput knee, and adapts a separate

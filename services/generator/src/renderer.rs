@@ -5,7 +5,7 @@ use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
-use prost::bytes::BytesMut;
+use prost::bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
 use vello::wgpu::{self, Backends};
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
@@ -17,17 +17,24 @@ const MAX_IN_FLIGHT: usize = 4;
 
 type MapResult = Result<(), wgpu::BufferAsyncError>;
 
+pub struct JobAck {
+    pub payload: Bytes,
+    pub req_id: String,
+    pub acker: async_nats::jetstream::message::Acker,
+}
+
 pub struct SceneTask {
     pub scene: Scene,
     pub width: u32,
     pub height: u32,
     pub req_id: String,
     pub job_start: Instant,
+    pub ack: Option<JobAck>,
 }
 
 impl SceneTask {
     pub fn new(scene: Scene, width: u32, height: u32) -> Self {
-        Self { scene, width, height, req_id: String::new(), job_start: Instant::now() }
+        Self { scene, width, height, req_id: String::new(), job_start: Instant::now(), ack: None }
     }
 }
 
@@ -37,6 +44,8 @@ pub struct RenderedJob {
     pub frame: Result<BytesMut, RenderError>,
     pub req_id: String,
     pub job_start: Instant,
+    pub ack: Option<JobAck>,
+    pub dead_letter: bool,
 }
 
 pub enum SceneOutput {
@@ -48,6 +57,7 @@ pub struct FailedJob {
     pub req_id: String,
     pub job_start: Instant,
     pub error: RenderError,
+    pub ack: Option<JobAck>,
 }
 
 struct Target {
@@ -175,6 +185,8 @@ impl RenderContext {
                                 frame: Err(failed.error),
                                 req_id: failed.req_id,
                                 job_start: failed.job_start,
+                                ack: failed.ack,
+                                dead_letter: true,
                             };
                             if out.send(job).is_err() {
                                 return;
@@ -182,7 +194,7 @@ impl RenderContext {
                             continue;
                         }
                     };
-                    let SceneTask { scene, width, height, req_id, job_start } = task;
+                    let SceneTask { scene, width, height, req_id, job_start, ack } = task;
                     if let Some(recycle) = &pixel_recycle {
                         while let Ok(buf) = recycle.try_recv() {
                             pixel_pool.push(buf);
@@ -205,6 +217,7 @@ impl RenderContext {
                                 height,
                                 req_id,
                                 job_start,
+                                ack,
                                 submitted,
                             });
                         }
@@ -216,6 +229,8 @@ impl RenderContext {
                                 frame: Err(e),
                                 req_id,
                                 job_start,
+                                ack,
+                                dead_letter: true,
                             };
                             if out.send(job).is_err() {
                                 return;
@@ -227,10 +242,10 @@ impl RenderContext {
                 let Some(pending) = in_flight.pop_front() else {
                     break;
                 };
-                let PendingFrame { flight, width, height, req_id, job_start, submitted } = pending;
+                let PendingFrame { flight, width, height, req_id, job_start, ack, submitted } = pending;
                 let frame = ctx.complete(flight);
                 record_stage("gen_gpu", submitted);
-                if out.send(RenderedJob { width, height, frame, req_id, job_start }).is_err()
+                if out.send(RenderedJob { width, height, frame, req_id, job_start, ack, dead_letter: false }).is_err()
                 {
                     return;
                 }
@@ -245,6 +260,7 @@ struct PendingFrame {
     height: u32,
     req_id: String,
     job_start: Instant,
+    ack: Option<JobAck>,
     submitted: Instant,
 }
 
