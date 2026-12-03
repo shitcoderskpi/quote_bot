@@ -78,16 +78,14 @@ services:
       - TEMPLATE
       - DPI
       - CALIBRATION_FILE
-      # Must bind 0.0.0.0 inside the container for the published port to work.
       - METRICS_ADDR=0.0.0.0:9100
+      - ENCODE_WORKERS
+      - GPU_WORKERS
+      - SCENE_WORKERS
     devices:
       - /dev/dri:/dev/dri
-    # Rootless Docker: container root maps to the host user, so this must stay
-    # root for the CALIBRATION_FILE bind mount to be writable (the image's `app`
-    # user is an unmapped subordinate uid and gets EACCES on the mount).
     user: "0:0"
     ports:
-      # Publish the Prometheus endpoint to localhost only.
       - "127.0.0.1:9100:9100"
     volumes:
       - ../services/generator/templates:/app/templates

@@ -27,7 +27,7 @@ use crate::small_string::SmallString;
 
 /// A candidate must beat the incumbent by at least this factor. The effective
 /// threshold is raised to the measured noise (see `improve_threshold`).
-const IMPROVE_FACTOR: f64 = 1.03;
+const IMPROVE_FACTOR: f64 = 1.05;
 /// Upper bound on the noise-derived threshold, so a noisy baseline cannot
 /// freeze the search entirely.
 const IMPROVE_FACTOR_MAX: f64 = 1.15;
@@ -91,10 +91,7 @@ pub enum Source {
 pub struct Resolution {
     pub workers: Workers,
     pub source: Source,
-    /// Throughput in msg/s measured for this config; drives the drift check.
-    /// `None` for static configs.
     pub expected_mps: Option<f64>,
-    /// The cache was flagged by a previous run's drift check.
     pub suspect: bool,
 }
 
@@ -115,7 +112,10 @@ impl Resolution {
 /// The environment knobs only supply fallback defaults; they never override a
 /// calibration result.
 pub fn resolve(cfg: &Arc<Config>) -> Resolution {
-    let adapters = pollster::block_on(wgpu::Instance::default().enumerate_adapters(Backends::PRIMARY));
+    let mut adapters = pollster::block_on(wgpu::Instance::default().enumerate_adapters(Backends::PRIMARY));
+    if !cfg.allow_cpu && adapters.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu) {
+        adapters.retain(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
+    }
     if adapters.is_empty() {
         error!("No GPU adapter found; worker counts default and startup will fail anyway");
     }
@@ -585,6 +585,7 @@ fn measure_pipeline(
 
     let render_ctx = RenderContext::new_configured(
         workers.gpu,
+        cfg.allow_cpu,
         Some(scene_rx),
         Some(render_tx),
         Some(pixel_recycle_rx),

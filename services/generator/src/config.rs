@@ -17,6 +17,7 @@ pub struct Config {
     pub batch_max: usize,
     pub batch_initial: usize,
     pub calibration_file: SmallString,
+    pub allow_cpu: bool,
 }
 
 impl Config {
@@ -66,6 +67,10 @@ impl Config {
         // controller probes down from here once it has saturated windows.
         let batch_initial = parse_usize("BATCH_INITIAL", batch_max).min(batch_max);
         let calibration_file = env::var("CALIBRATION_FILE").unwrap_or_default();
+        let allow_cpu = env::var("ALLOW_CPU")
+            .ok()
+            .and_then(|p| p.parse::<bool>().ok())
+            .unwrap_or(false);
 
         Ok(Self {
             nats_url: nats_url.into(),
@@ -81,6 +86,7 @@ impl Config {
             batch_max,
             batch_initial,
             calibration_file: calibration_file.into(),
+            allow_cpu,
         })
     }
 }

@@ -48,6 +48,13 @@ func newMetadataStore() *metadataStore {
 }
 
 var requestMetadata = newMetadataStore()
+var zstdEncoder = func() *zstd.Encoder {
+	w, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	if err != nil {
+		panic(fmt.Sprintf("zstd init: %v", err))
+	}
+	return w
+}()
 
 func (s *metadataStore) add(m *Metadata) {
 	s.mu.Lock()
@@ -254,18 +261,8 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 			_, _ = msg.Reply(b, "Failed to create quote request", nil)
 			return nil
 		}
-		meta := &Metadata{
-			ID:         reqId.String(),
-			ChatID:     reply.Chat.Id,
-			MessageID:  reply.MessageId,
-			EnqueuedAt: time.Now(),
-			done:       make(chan error, 1),
-		}
-		requestMetadata.add(meta)
-		defer requestMetadata.remove(meta.ID)
-
 		quoteReq := &pb.QuoteRequest{
-			ReqId:    meta.ID,
+			ReqId:    reqId.String(),
 			Theme:    theme,
 			Dpi:      optionalUint32(dpi),
 			Messages: qmsgs,
@@ -277,12 +274,18 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 			return err
 		}
 
-		encoder, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression))
-		if err != nil {
-			log.Printf("Failed to create zstd encoder: %v", err)
-			return err
+		compressedData := zstdEncoder.EncodeAll(pbData, make([]byte, 0, zstdEncoder.MaxEncodedSize(len(pbData))))
+
+		meta := &Metadata{
+			ID:         quoteReq.ReqId,
+			ChatID:     reply.Chat.Id,
+			MessageID:  reply.MessageId,
+			EnqueuedAt: time.Now(),
+			done:       make(chan error, 1),
 		}
-		compressedData := encoder.EncodeAll(pbData, make([]byte, 0, len(pbData)))
+		requestMetadata.add(meta)
+		defer requestMetadata.remove(meta.ID)
+
 		jobCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 
@@ -322,11 +325,9 @@ func consumeResults(ctx context.Context, queue Queue, b *gotgbot.Bot, store *met
 				return
 			}
 			log.Printf("Failed to dequeue result: %v", err)
-			time.Sleep(100 * time.Millisecond)
 			continue
 		}
 		if len(resultData) == 0 {
-			time.Sleep(10 * time.Millisecond)
 			continue
 		}
 

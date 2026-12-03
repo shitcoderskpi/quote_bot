@@ -65,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Shutdown cascades through channel closure, so the handle is not kept.
     renderer::RenderContext::new_configured(
         workers.gpu,
+        cfg.allow_cpu,
         Some(scene_rx),
         Some(render_tx),
         Some(recycle_rx),

@@ -12,15 +12,11 @@ use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene}
 
 const READBACK_POOL_MAX: usize = 4;
 const PIXEL_POOL_MAX: usize = 16;
-/// Frames one GPU worker keeps submitted at a time. The GPU renders frame
-/// N+1 while the CPU maps and copies frame N, so the device stays busy for
-/// the whole readback round trip instead of idling through it.
-const MAX_IN_FLIGHT: usize = 3;
+
+const MAX_IN_FLIGHT: usize = 4;
 
 type MapResult = Result<(), wgpu::BufferAsyncError>;
 
-/// Scene stage output. The GPU worker consumes the scene and, when a
-/// scene-recycle channel is wired, hands it back to the scene stage's pool.
 pub struct SceneTask {
     pub scene: Scene,
     pub width: u32,
@@ -30,15 +26,11 @@ pub struct SceneTask {
 }
 
 impl SceneTask {
-    /// Convenience constructor for tests, benches and golden runs. The request
-    /// id is empty because those callers do not publish a `ResultImage`.
     pub fn new(scene: Scene, width: u32, height: u32) -> Self {
         Self { scene, width, height, req_id: String::new(), job_start: Instant::now() }
     }
 }
 
-/// GPU stage output. Render errors travel as `Err` so a bad frame never
-/// stalls the pipeline; the encode stage turns it into an error result.
 pub struct RenderedJob {
     pub width: u32,
     pub height: u32,
@@ -47,15 +39,11 @@ pub struct RenderedJob {
     pub job_start: Instant,
 }
 
-/// What the scene stage hands to the GPU stage. A scene-stage failure becomes
-/// a `Failed` event that flows through the GPU stage untouched, so the caller
-/// still receives an error result instead of the job vanishing.
 pub enum SceneOutput {
     Task(SceneTask),
     Failed(FailedJob),
 }
 
-/// A job that failed before or during rendering, on its way to the publisher.
 pub struct FailedJob {
     pub req_id: String,
     pub job_start: Instant,
@@ -70,8 +58,6 @@ struct Target {
     buffer: wgpu::Buffer,
 }
 
-/// A frame submitted to the GPU but not yet read back. Owned by the worker's
-/// in-flight queue between [`GpuContext::submit`] and [`GpuContext::complete`].
 struct InFlight {
     target: Target,
     width: u32,
@@ -89,30 +75,22 @@ struct GpuContext {
     targets: Vec<Target>,
 }
 
-/// Handle to the GPU stage: `gpu_workers` threads, worker `i` bound to adapter
-/// `i % num_adapters` with its own device and renderer, all fed by one MPMC
-/// task channel.
-///
-/// With external `scene_rx` / `out_tx` ends (main, calibrator) the workers use
-/// the bounded stage queues. Otherwise an internal unbounded pair is used,
-/// addressed through `send_render_task` / `output_receiver`.
 pub struct RenderContext {
     tx: Sender<SceneOutput>,
     out_rx: Receiver<RenderedJob>,
 }
 
 impl RenderContext {
-    /// One worker per adapter.
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_configured(0, None, None, None, None, Arc::new(BatchControl::default()))
+        Self::new_configured(0, false, None, None, None, None, Arc::new(BatchControl::default()))
     }
 
-    /// One worker per adapter, with pixel-buffer recycling.
     pub fn new_with_pixel_recycle(
         recycle_rx: Receiver<BytesMut>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::new_configured(
             0,
+            false,
             None,
             None,
             Some(recycle_rx),
@@ -121,8 +99,6 @@ impl RenderContext {
         )
     }
 
-    /// Submits a task on the internal channel. Fails when external stage
-    /// channels are wired.
     /// Submits a task on the internal channel. Fails when external stage
     /// channels are wired.
     pub fn send_render_task(
@@ -136,11 +112,9 @@ impl RenderContext {
         self.out_rx.clone()
     }
 
-    /// `gpu_workers == 0` means one worker per adapter. `pixel_recycle`
-    /// returns consumed pixel buffers from the encode stage; `scene_recycle`
-    /// returns consumed scenes to the scene stage.
     pub fn new_configured(
         gpu_workers: usize,
+        allow_virtual_gpu: bool,
         scene_rx: Option<Receiver<SceneOutput>>,
         out_tx: Option<Sender<RenderedJob>>,
         pixel_recycle: Option<Receiver<BytesMut>>,
@@ -152,7 +126,10 @@ impl RenderContext {
         let task_rx = scene_rx.unwrap_or(rx);
         let out = out_tx.unwrap_or(out_tx_internal);
 
-        let adapters = pollster::block_on(wgpu::Instance::default().enumerate_adapters(Backends::PRIMARY));
+        let mut adapters = pollster::block_on(wgpu::Instance::default().enumerate_adapters(Backends::PRIMARY));
+        if !allow_virtual_gpu && adapters.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu) {
+            adapters.retain(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
+        }
         if adapters.is_empty() {
             return Err("no GPU adapter available".into());
         }
@@ -185,16 +162,12 @@ impl RenderContext {
         while let Some(batch) = recv_batch(&rx, batches.factor(Stage::Gpu)) {
             record_batch(Stage::Gpu.name(), batch.len());
             let mut tasks: VecDeque<SceneOutput> = batch.into();
-            // One worker submits up to `MAX_IN_FLIGHT` frames before waiting
-            // for the oldest, overlapping GPU rendering with CPU readback.
             let mut in_flight: VecDeque<PendingFrame> = VecDeque::new();
             loop {
                 while in_flight.len() < MAX_IN_FLIGHT {
                     let Some(output) = tasks.pop_front() else { break };
                     let task = match output {
                         SceneOutput::Task(task) => task,
-                        // Scene-stage failures skip the GPU entirely and travel
-                        // straight to the encode stage as an error result.
                         SceneOutput::Failed(failed) => {
                             let job = RenderedJob {
                                 width: 0,
@@ -221,8 +194,6 @@ impl RenderContext {
 
                     let submitted = Instant::now();
                     let outcome = ctx.submit(&scene, width, height, pixels);
-                    // The scene is fully consumed by `submit`; hand it back
-                    // to the scene pool while the GPU renders the frame.
                     if let Some(scenes) = &scene_recycle {
                         let _ = scenes.try_send(scene);
                     }
@@ -268,8 +239,6 @@ impl RenderContext {
     }
 }
 
-/// A frame in a worker's in-flight queue: the GPU handle plus the job
-/// metadata needed to emit the `RenderedJob` once the pixels arrive.
 struct PendingFrame {
     flight: InFlight,
     width: u32,
@@ -279,7 +248,6 @@ struct PendingFrame {
     submitted: Instant,
 }
 
-/// Takes a pooled buffer with enough capacity for `needed` bytes, or allocates one.
 fn take_buffer(pool: &mut SmallVec<[BytesMut; PIXEL_POOL_MAX]>, needed: usize) -> BytesMut {
     match pool.iter().position(|b| b.capacity() >= needed) {
         Some(i) => {
@@ -399,8 +367,6 @@ impl GpuContext {
         );
         let submission = self.queue.submit(std::iter::once(encoder.finish()));
 
-        // One oneshot per frame, so any number of frames can have maps
-        // pending at once. The callback fires during `poll` in `complete`.
         let (map_tx, map_rx) = bounded::<MapResult>(1);
         let slice = target.buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -541,6 +507,7 @@ mod tests {
         let (stx, srx) = unbounded::<Scene>();
         let ctx = RenderContext::new_configured(
             0,
+            false,
             None,
             None,
             None,
