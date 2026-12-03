@@ -51,6 +51,31 @@ Missing keys evaluate to the given default instead of raising an error.
 | `group_start`         | bool   | `#t` on the first message of a group from one sender                               |
 | `group_end`           | bool   | `#t` on the last message of a group from one sender                                |
 
+### Forwarded-message keys
+
+When a message has a forward origin, the following keys are also available in its
+payload hash:
+
+| Key                             | Type   | Description                                                                |
+|---------------------------------|--------|----------------------------------------------------------------------------|
+| `forwarded_username`            | string | Display name of the original author, chat, or channel                      |
+| `forwarded_hidden`              | bool   | `#t` when the original author is hidden                                    |
+| `forwarded_image`               | string | Original author's avatar photo as JPEG data; absent when there is no photo |
+| `forwarded_avatar_initials`     | string | Initials derived from `forwarded_username` (up to two, upper-case)         |
+| `forwarded_avatar_color_top`    | string | Original avatar gradient top color (hex)                                   |
+| `forwarded_avatar_color_bottom` | string | Original avatar gradient bottom color (hex)                                |
+| `forwarded_name_color`          | string | Original author's name color (hex)                                         |
+
+All forwarded-message keys are absent when the message was not forwarded. A template
+can therefore detect and render a forward origin with a default value:
+
+```scheme
+(define name (get-payload m 'forwarded_username ""))
+(if (equal? name "")
+  #f
+  (text "Forwarded from" (size (pt 13))))
+```
+
 ## Units
 
 | Call            | Description                                 |

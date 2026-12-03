@@ -53,6 +53,14 @@ def paint(color: str, text: str) -> str:
 
 
 @dataclass
+class FakeForwardOrigin:
+    username: str
+    color_index: int = 0
+    hidden: bool = False
+    image_bytes: Optional[bytes] = None
+
+
+@dataclass
 class FakeMessage:
     username: str
     content: str
@@ -62,6 +70,7 @@ class FakeMessage:
     user_role: Optional[str] = "member"
     entities: list = field(default_factory=list)
     image_bytes: Optional[bytes] = None
+    forward: Optional[FakeForwardOrigin] = None
 
     def __post_init__(self):
         # Entity offsets/lengths are byte offsets into the content: the bot
@@ -82,12 +91,18 @@ class FakeMessage:
         if self.user_role is not None:
             author.user_role = self.user_role
         if self.image_bytes is not None:
-            msg.image = self.image_bytes
+            author.image = self.image_bytes
         for ent in self.entities:
             pb_ent = msg.entities.add()
             pb_ent.type = ent["type"]
             pb_ent.offset = ent["offset"]
             pb_ent.length = ent["length"]
+        if self.forward is not None:
+            msg.forward.author.username = self.forward.username
+            msg.forward.author.color_index = self.forward.color_index
+            msg.forward.hidden = self.forward.hidden
+            if self.forward.image_bytes is not None:
+                msg.forward.author.image = self.forward.image_bytes
         return msg
 
 
@@ -214,6 +229,30 @@ def build_tests() -> dict[str, FakeQuote]:
             username="No Avatar User",
             content="User without a profile photo",
             image_bytes=b"",
+        ),
+        "forwarded": FakeQuote(
+            [
+                FakeMessage(
+                    "Alice Smith",
+                    "Forwarded from a known user",
+                    sender_index=0,
+                    color_index=2,
+                    forward=FakeForwardOrigin(
+                        username="Max Mustermann",
+                        color_index=3,
+                    ),
+                ),
+                FakeMessage(
+                    "Alice Smith",
+                    "Forwarded from a hidden user",
+                    sender_index=0,
+                    color_index=2,
+                    forward=FakeForwardOrigin(
+                        username="Anonymous",
+                        hidden=True,
+                    ),
+                ),
+            ]
         ),
         "multi_same_sender": FakeQuote(
             [
@@ -438,9 +477,13 @@ async def run_test(
     )
     for i, m in enumerate(msg.messages):
         avatar = f"{len(m.image_bytes)}B" if m.image_bytes else "no"
+        forwarded = (
+            f", forwarded from {m.forward.username}" if m.forward is not None else ""
+        )
         print(
             f"  [{i}] s{m.sender_index} {m.username}: {m.content[:40]!r}"
-            f"{'...' if len(m.content) > 40 else ''} (avatar {avatar}, {len(m.entities)} entities)"
+            f"{'...' if len(m.content) > 40 else ''} (avatar {avatar}, {len(m.entities)} entities"
+            f"{forwarded})"
         )
 
     payload = msg.to_protobuf_bytes()

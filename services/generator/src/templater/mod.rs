@@ -30,6 +30,13 @@ pub struct Symbols {
     group_end: SteelVal,
     messages: SteelVal,
     theme: SteelVal,
+    forwarded_username: SteelVal,
+    forwarded_hidden: SteelVal,
+    forwarded_image: SteelVal,
+    forwarded_avatar_initials: SteelVal,
+    forwarded_avatar_color_top: SteelVal,
+    forwarded_avatar_color_bottom: SteelVal,
+    forwarded_name_color: SteelVal,
 }
 
 impl Symbols {
@@ -50,6 +57,13 @@ impl Symbols {
             group_end: sym("group_end"),
             messages: sym("messages"),
             theme: sym("theme"),
+            forwarded_username: sym("forwarded_username"),
+            forwarded_hidden: sym("forwarded_hidden"),
+            forwarded_image: sym("forwarded_image"),
+            forwarded_avatar_initials: sym("forwarded_avatar_initials"),
+            forwarded_avatar_color_top: sym("forwarded_avatar_color_top"),
+            forwarded_avatar_color_bottom: sym("forwarded_avatar_color_bottom"),
+            forwarded_name_color: sym("forwarded_name_color"),
         }
     }
 }
@@ -78,19 +92,14 @@ impl Templater {
         group_start: bool,
         group_end: bool,
     ) -> Result<SteelVal, SteelErr> {
-        let QuoteMessage { author, content, entities, image, .. } = msg;
-        let Author { color_index, username, user_status, user_role, .. } =
+        let QuoteMessage { author, content, entities, forward, .. } = msg;
+        let Author { color_index, username, user_status, user_role, image, .. } =
             author.unwrap_or_else(|| Author {
                 username: "Unknown".to_owned(),
                 ..Default::default()
             });
 
-        let initials: SmallString = username
-            .split_whitespace()
-            .take(2)
-            .filter_map(|w| w.chars().next())
-            .flat_map(char::to_uppercase)
-            .collect();
+        let initials = Self::initials(&username);
         let (top, bottom) = Self::avatar_colors(color_index);
         let peer_color = Self::peer_color(color_index);
 
@@ -118,7 +127,45 @@ impl Templater {
         m.insert(s.group_start.clone(), SteelVal::BoolV(group_start));
         m.insert(s.group_end.clone(), SteelVal::BoolV(group_end));
 
+        if let Some(forward) = forward {
+            let origin = forward.author.unwrap_or_default();
+            let (top, bottom) = Self::avatar_colors(origin.color_index);
+            let origin_initials = Self::initials(&origin.username);
+            m.insert(
+                s.forwarded_username.clone(),
+                SteelVal::StringV(origin.username.into()),
+            );
+            m.insert(s.forwarded_hidden.clone(), SteelVal::BoolV(forward.hidden));
+            if !origin.image.is_empty() {
+                m.insert(
+                    s.forwarded_image.clone(),
+                    SteelImage::new(origin.image.into()).into_steelval(),
+                );
+            }
+            m.insert(
+                s.forwarded_avatar_initials.clone(),
+                SteelVal::StringV(origin_initials.into()),
+            );
+            m.insert(s.forwarded_avatar_color_top.clone(), SteelVal::StringV(top.into()));
+            m.insert(
+                s.forwarded_avatar_color_bottom.clone(),
+                SteelVal::StringV(bottom.into()),
+            );
+            m.insert(
+                s.forwarded_name_color.clone(),
+                SteelVal::StringV(Self::peer_color(origin.color_index).into()),
+            );
+        }
+
         Ok(SteelVal::HashMapV(Gc::new(m).into()))
+    }
+    fn initials(username: &str) -> SmallString {
+        username
+            .split_whitespace()
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .flat_map(char::to_uppercase)
+            .collect()
     }
 
     pub fn update_payload(&mut self, req: QuoteRequest) -> Result<(), SteelErr> {
@@ -206,7 +253,7 @@ mod tests {
     use super::*;
     use crate::primitives::node::Content;
     use crate::primitives::paint::Paint;
-    use crate::proto::quote::Entity;
+    use crate::proto::quote::{Entity, ForwardOrigin};
     use taffy::prelude::Dimension;
 
     const EPSILON: f32 = 0.0001;
@@ -234,6 +281,13 @@ mod tests {
 
     fn msg_with_text(content: &str, entities: Vec<Entity>) -> QuoteMessage {
         QuoteMessage { content: content.to_owned(), entities, ..Default::default() }
+    }
+
+    fn msg_with_forward(author: Author, hidden: bool) -> QuoteMessage {
+        QuoteMessage {
+            forward: Some(ForwardOrigin { author: Some(author), hidden }),
+            ..Default::default()
+        }
     }
 
     macro_rules! text_of {
@@ -397,6 +451,52 @@ mod tests {
     fn render_empty_image_is_absent() {
         let node = render(
             r#"(node (text (if (get-payload m 'image #f) "has" "none")))"#,
+            QuoteMessage::default(),
+        );
+        assert_eq!(text_of!(node).text, "none");
+    }
+
+    #[test]
+    fn render_forwarded_origin() {
+        let msg = msg_with_forward(
+            Author {
+                username: "Ada Lovelace".to_owned(),
+                color_index: 3,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(payload_text("forwarded_username", msg.clone()), "Ada Lovelace");
+        assert_eq!(payload_text("forwarded_avatar_initials", msg.clone()), "AL");
+        assert_eq!(payload_text("forwarded_avatar_color_top", msg.clone()), "#9AD164");
+        assert_eq!(payload_text("forwarded_avatar_color_bottom", msg.clone()), "#46BA43");
+        assert_eq!(payload_text("forwarded_name_color", msg.clone()), "#7BC862");
+
+        let node = render(
+            r#"(node (text (if (get-payload m 'forwarded_hidden #f) "hidden" "shown")))"#,
+            msg,
+        );
+        assert_eq!(text_of!(node).text, "shown");
+    }
+
+    #[test]
+    fn render_hidden_forwarded_origin() {
+        let msg = msg_with_forward(
+            Author { username: "Anonymous".to_owned(), ..Default::default() },
+            true,
+        );
+        assert_eq!(payload_text("forwarded_username", msg.clone()), "Anonymous");
+        let node = render(
+            r#"(node (text (if (get-payload m 'forwarded_hidden #f) "hidden" "shown")))"#,
+            msg,
+        );
+        assert_eq!(text_of!(node).text, "hidden");
+    }
+
+    #[test]
+    fn render_without_forwarded_origin() {
+        let node = render(
+            r#"(node (text (if (equal? (get-payload m 'forwarded_username "") "") "none" "has")))"#,
             QuoteMessage::default(),
         );
         assert_eq!(text_of!(node).text, "none");

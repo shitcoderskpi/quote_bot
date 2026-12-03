@@ -503,7 +503,7 @@ fn synthetic_payloads() -> Vec<Bytes> {
             author: Some(author(username, color_index, sender_index)),
             content: content.to_owned(),
             entities,
-            image: Vec::new(),
+            ..Default::default()
         }
     }
     fn request(messages: Vec<proto::quote::QuoteMessage>) -> proto::quote::QuoteRequest {

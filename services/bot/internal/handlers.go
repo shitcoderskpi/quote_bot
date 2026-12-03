@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -135,40 +134,7 @@ func userAvatar(b *gotgbot.Bot, userID int64) []byte {
 		return nil
 	}
 
-	sizes := photos.Photos[0]
-	file, err := b.GetFile(sizes[0].FileId, nil)
-	if err != nil {
-		log.Printf("Failed to get profile photo file for user %d: %v", userID, err)
-		return nil
-	}
-
-	if data, ok := readLocalFile(b.Token, file.FilePath); ok {
-		return data
-	}
-	log.Printf("avatar: local read failed for %q, trying HTTP", file.FilePath)
-
-	resp, err := avatarClient.Get(file.URL(b, nil))
-	if err != nil {
-		log.Printf("Failed to download profile photo for user %d: %v", userID, err)
-		return nil
-	}
-	defer func(Body io.ReadCloser) {
-		if err := Body.Close(); err != nil {
-			log.Printf("Failed to close response body reader: %v", err)
-		}
-	}(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		log.Printf("Failed to download profile photo for user %d: status %d", userID, resp.StatusCode)
-		return nil
-	}
-
-	var avatar bytes.Buffer
-	if _, err := io.Copy(&avatar, io.LimitReader(resp.Body, 5<<20)); err != nil {
-		log.Printf("Failed to read profile photo for user %d: %v", userID, err)
-		return nil
-	}
-	return avatar.Bytes()
+	return downloadFile(b, photos.Photos[0][0].FileId)
 }
 
 func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
@@ -225,6 +191,7 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 		}
 
 		cache := newSenderCache(b, reply.Chat.Id)
+		forwards := newForwardResolver(b)
 		var qmsgs []*pb.QuoteMessage
 		var senderOf []*sender
 
@@ -242,6 +209,7 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 				Author:   s.author,
 				Content:  text,
 				Entities: convertEntities(text, ents),
+				Forward:  forwards.origin(m),
 			})
 		}
 		if len(qmsgs) == 0 {
@@ -251,7 +219,9 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 
 		for i, qm := range qmsgs {
 			if i+1 == len(qmsgs) || senderOf[i+1] != senderOf[i] {
-				qm.Image = senderOf[i].avatar
+				author := qm.Author
+				author.Image = senderOf[i].avatar
+				qm.Author = author
 			}
 		}
 

@@ -2,9 +2,12 @@ package bot
 
 import (
 	"bot/pb"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"sort"
 
 	"github.com/PaulSonOfLars/gotgbot/v2"
@@ -77,6 +80,42 @@ func (c *senderCache) get(u *gotgbot.User, tag string) *sender {
 	s.author.SenderIndex = s.index
 	c.byID[u.Id] = s
 	return s
+}
+
+func downloadFile(b *gotgbot.Bot, fileID string) []byte {
+	file, err := b.GetFile(fileID, nil)
+	if err != nil {
+		log.Printf("Failed to get file %s: %v", fileID, err)
+		return nil
+	}
+
+	if data, ok := readLocalFile(b.Token, file.FilePath); ok {
+		return data
+	}
+	log.Printf("file: local read failed for %q, trying HTTP", file.FilePath)
+
+	resp, err := avatarClient.Get(file.URL(b, nil))
+	if err != nil {
+		log.Printf("Failed to download file %s: %v", fileID, err)
+		return nil
+	}
+	defer func(Body io.ReadCloser) {
+		if err := Body.Close(); err != nil {
+			log.Printf("Failed to close response body reader: %v", err)
+		}
+	}(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("Failed to download file %s: status %d", fileID, resp.StatusCode)
+		return nil
+	}
+
+	var data bytes.Buffer
+	if _, err := io.Copy(&data, io.LimitReader(resp.Body, 5<<20)); err != nil {
+		log.Printf("Failed to read file %s: %v", fileID, err)
+		return nil
+	}
+	return data.Bytes()
 }
 
 func messageText(m *gotgbot.Message) (string, []gotgbot.MessageEntity) {

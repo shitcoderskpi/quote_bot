@@ -2,6 +2,7 @@
 (define theme-link-color   (hex "#4B8FCA"))
 (define theme-code-family  "SF Mono")
 (define theme-code-color   (hex "#BFD4E7"))
+(define theme-forwarded-color (hex "#77BCFC"))
 
 ; From https://github.com/DrKLO/Telegram/blob/master/TMessagesProj/src/main/java/org/telegram/ui/ActionBar/MessageDrawable.java#L745
 (define tail-path
@@ -39,6 +40,42 @@
 ;; keeps bubbles aligned when the avatar is not shown
 (define (avatar-spacer)
   (node (style (width (px 36)) (margin-right (px 10)))))
+
+;; mini avatar of the author a message was forwarded from; hidden users get
+;; no avatar at all
+(define (forwarded-avatar m)
+  (define img (get-payload m 'forwarded_image #f))
+  (if (get-payload m 'forwarded_hidden #f)
+    #f
+    (node (style (relative) (direction 'row) (align-items 'center) (justify-content 'center)
+            (width (px 21)) (height (px 21)))
+        (if img
+          (image img (circle (px 21)))
+          (node (style (relative) (width (px 21)) (height (px 21))
+                  (direction 'row) (align-items 'center) (justify-content 'center))
+            (node (style (absolute) (inset (px 0) (px 0) (px 0) (px 0)))
+              (shape (circle)
+                (fill (linear-gradient
+                        (hex (get-payload m 'forwarded_avatar_color_top "#ddd"))
+                        (hex (get-payload m 'forwarded_avatar_color_bottom "#fff"))))))
+            (text (get-payload m 'forwarded_avatar_initials "CD")
+              (size (pt 7.5)) (color (hex "#ffffff")) (family "sans-serif") (bold)))))))
+
+
+;; "Forwarded from <name>" label, drawn above the message content
+(define (forwarded-label m)
+  (define name (get-payload m 'forwarded_username ""))
+  (if (equal? name "")
+    #f
+    (node (style (direction 'row) (align-items 'center)
+            (gap (px 4))
+            (margin-bottom (px 4)))
+      (text "Forwarded from"
+        (size (pt 13)) (color theme-forwarded-color) (family "SF Pro Display"))
+      (forwarded-avatar m)
+      (text name
+        (size (pt 13)) (color theme-forwarded-color) (family "SF Pro Display")
+        (if (get-payload m 'forwarded_hidden #f) (regular) (bold))))))
 
 (define (header m)
   (define user-status (get-payload m 'user_status ""))
@@ -88,6 +125,8 @@
         #f)
 
       (if start? (header m) #f)
+
+      (forwarded-label m)
 
       (text (get-payload m 'content "")
         #:entities (get-payload m 'entities #f)

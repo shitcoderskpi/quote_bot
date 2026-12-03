@@ -8,7 +8,7 @@
 //!   UPDATE_SNAPSHOT=1 cargo test -p generator --test golden
 
 use quote_generator::primitives::{Renderer, Viewport};
-use quote_generator::proto::quote::{Author, Entity, QuoteMessage, QuoteRequest};
+use quote_generator::proto::quote::{Author, Entity, ForwardOrigin, QuoteMessage, QuoteRequest};
 use quote_generator::renderer::{RenderContext, SceneTask};
 use quote_generator::templater::Templater;
 use prost::bytes::BytesMut;
@@ -48,8 +48,30 @@ fn msg(
         author: Some(author(username, color_index, sender_index, status, role)),
         content: content.to_owned(),
         entities,
-        image: Vec::new(),
+        ..Default::default()
     }
+}
+
+/// A message that was forwarded from someone else.
+fn forwarded_msg(
+    username: &str,
+    color_index: i32,
+    sender_index: u32,
+    forwarded_from: &str,
+    forwarded_color_index: i32,
+    hidden: bool,
+    content: &str,
+) -> QuoteMessage {
+    let mut msg = msg(username, color_index, sender_index, "", "member", content, vec![]);
+    msg.forward = Some(ForwardOrigin {
+        author: Some(Author {
+            username: forwarded_from.to_owned(),
+            color_index: forwarded_color_index,
+            ..Default::default()
+        }),
+        hidden,
+    });
+    msg
 }
 
 fn ent(kind: &str, offset: i32, length: i32) -> Entity {
@@ -99,6 +121,45 @@ fn request_kitchen_sink() -> QuoteRequest {
                 "Premium",
                 "administrator",
                 "Second sender, first message",
+                vec![],
+            ),
+        ],
+    }
+}
+
+/// Covers: the "Forwarded from" label with a gradient avatar, the label of a
+/// hidden user (no avatar, regular weight) and a message without a label.
+fn request_forwarded() -> QuoteRequest {
+    QuoteRequest {
+        req_id: "golden-forwarded".to_owned(),
+        theme: "light".to_owned(),
+        dpi: Some(DPI),
+        messages: vec![
+            forwarded_msg(
+                "Alice Smith",
+                2,
+                0,
+                "Max Mustermann",
+                3,
+                false,
+                "Forwarded from a known user",
+            ),
+            forwarded_msg(
+                "Alice Smith",
+                2,
+                0,
+                "Anonymous",
+                0,
+                true,
+                "Forwarded from a hidden user",
+            ),
+            msg(
+                "Alice Smith",
+                2,
+                0,
+                "",
+                "member",
+                "Not forwarded at all",
                 vec![],
             ),
         ],
@@ -216,4 +277,9 @@ fn snapshot(name: &str, req_bytes: &[u8]) {
 #[test]
 fn golden_kitchen_sink() {
     snapshot("kitchen_sink", &request_kitchen_sink().encode_to_vec());
+}
+
+#[test]
+fn golden_forwarded() {
+    snapshot("forwarded", &request_forwarded().encode_to_vec());
 }
