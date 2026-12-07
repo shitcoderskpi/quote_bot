@@ -188,5 +188,8 @@ local running NATS server and a running generator.
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE).
-See [NOTICE](NOTICE) for attribution.
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+Third-party dependency licenses:
+* [THIRD_PARTY_LICENSES.html](services/generator/THIRD_PARTY_LICENSES.html)
+* [services/bot/third_party/go-licenses/*](services/bot/third_party/go-licenses/)
