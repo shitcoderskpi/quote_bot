@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"cmp"
+	"slices"
 	"unicode/utf8"
 
 	"bot/pb"
@@ -26,10 +28,10 @@ func convertEntities(text string, entities []gotgbot.MessageEntity) []*pb.Entity
 	u16ToByte := []int{0}
 	for i, r := range text {
 		next := i + utf8.RuneLen(r)
-		u16ToByte = append(u16ToByte, next)
 		if r > 0xffff {
-			u16ToByte = append(u16ToByte, next)
+			u16ToByte = append(u16ToByte, i)
 		}
+		u16ToByte = append(u16ToByte, next)
 	}
 
 	result := make([]*pb.Entity, 0, len(entities))
@@ -50,5 +52,10 @@ func convertEntities(text string, entities []gotgbot.MessageEntity) []*pb.Entity
 			Length: int32(u16ToByte[end] - u16ToByte[start]),
 		})
 	}
+
+	slices.SortFunc(result, func(a, b *pb.Entity) int {
+		return cmp.Compare(a.Offset, b.Offset)
+	})
+
 	return result
 }

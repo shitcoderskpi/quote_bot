@@ -1,7 +1,7 @@
 use crate::primitives::node::{Node, Style};
 use crate::primitives::paint::Paint;
 use crate::primitives::shape::ShapeKind;
-use crate::primitives::text::{RichText, SpoilerStyle};
+use crate::primitives::text::{RichText, Span, SpoilerStyle};
 use std::cell::RefCell;
 use std::rc::Rc;
 use steel::rvals::{Custom, FromSteelVal, SteelVal};
@@ -231,9 +231,6 @@ pub enum TextMod {
     Strikethrough,
     LineHeight(f32),
     Align(crate::primitives::text::TextAlign),
-    LinkBrush(Paint),
-    CodeBrush(Paint),
-    CodeFamily(String),
     Wrap(bool),
     OverflowWrap(parley::OverflowWrap),
     SpoilerStyle(SpoilerStyle),
@@ -273,8 +270,34 @@ impl TextMod {
             TextMod::SpoilerFeather(f) => rich.spoiler_feather = *f,
             TextMod::LetterSpacing(s) => rich.default_letter_spacing = Some(*s),
             TextMod::BaselineShift(s) => rich.default_baseline_shift = Some(*s),
-            TextMod::LinkBrush(_) | TextMod::CodeFamily(_) | TextMod::CodeBrush(_) => {}
         }
+    }
+
+    pub fn apply_span(&self, span: &mut Span, root_font_size: f64) -> bool {
+        match self {
+            TextMod::Size(d) => {
+                span.font_size = Some(match d {
+                    SchemeDimension::Length(l) => *l as f64,
+                    SchemeDimension::Percent(p) => root_font_size * (*p as f64),
+                    _ => root_font_size,
+                });
+            }
+            TextMod::Brush(b) => span.paint = Some(b.clone()),
+            TextMod::Family(f) => span.font_family = Some(f.clone()),
+            TextMod::Weight(w) => span.weight = Some(*w),
+            TextMod::Italic => span.italic = true,
+            TextMod::Underline => span.underline = true,
+            TextMod::Strikethrough => span.strikethrough = true,
+            TextMod::LineHeight(lh) => span.line_height = Some(*lh),
+            TextMod::SpoilerStyle(_) => span.spoiler = true,
+            TextMod::Align(_)
+            | TextMod::Wrap(_)
+            | TextMod::OverflowWrap(_)
+            | TextMod::SpoilerFeather(_)
+            | TextMod::LetterSpacing(_)
+            | TextMod::BaselineShift(_) => return false,
+        }
+        true
     }
 }
 
@@ -632,16 +655,6 @@ mod tests {
         let mut rt = RichText::plain("x");
         TextMod::Align(crate::primitives::text::TextAlign::Center).apply(&mut rt);
         assert_eq!(rt.align, crate::primitives::text::TextAlign::Center);
-    }
-
-    #[test]
-    fn text_mod_link_color_and_code_family_are_noops() {
-        let mut rt = RichText::plain("x");
-        let before_family = rt.default_family.clone();
-        TextMod::LinkBrush(Paint::solid(Color::WHITE.into())).apply(&mut rt);
-        TextMod::CodeFamily("Fira Code".into()).apply(&mut rt);
-        assert!(matches!(rt.default_color, Paint::Solid(c) if c == Color::BLACK.into()));
-        assert_eq!(rt.default_family, before_family);
     }
 
     #[test]

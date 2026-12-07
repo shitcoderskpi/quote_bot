@@ -13,7 +13,7 @@ Each section below corresponds to a module in `src/templater/functions/`:
 [units](src/templater/functions/units.rs), [colors](src/templater/functions/colors.rs),
 [paints](src/templater/functions/paints.rs), [shapes](src/templater/functions/shapes.rs),
 [nodes](src/templater/functions/nodes.rs), [style](src/templater/functions/style.rs),
-[text](src/templater/functions/text.rs).
+[text](src/templater/functions/text.rs), [entities](src/templater/functions/entities.rs).
 
 ---
 
@@ -180,9 +180,6 @@ Creates a text node. First arg is the string content; remaining args are text mo
 | `(underline)`           | Adds an underline                                                          |
 | `(strikethrough)`       | Adds a strikethrough                                                       |
 | `(link-color C)`        | Sets color for links                                                       |
-| `(code-color C)`        | Sets the color of inline code / pre text                                   |
-| `(code-family S)`       | Sets font family for inline code                                           |
-| `(line-height N)`       | Sets relative line height                                                  |
 | `(wrap BOOL)`           | Sets whether text should wrap (`#t` or `#f`)                               |
 | `(overflow-wrap SYM)`   | `'normal`, `'anywhere`, `'break-word`                                      |
 | `(align SYM)`           | `'start`, `'center`, `'end`, `'justify`                                    |
@@ -226,10 +223,80 @@ parameter after the content string:
   (align 'center))
 ```
 
-> [!NOTE]
-> Entity types are applied automatically: bold/italic/underline/strikethrough/spoiler get their
-> styles, `code`/`pre` get `(code-family)` and `(code-color)`, link-like entities get
-> `(link-color)` and an underline. Unknown entity types are ignored.
+### Entity rules
+
+Entities are styled by rules: a hash from entity kind to what it looks like. Pass it with
+`#:rules`.
+
+```scheme
+(text (get-payload 'content "")
+  #:entities (get-payload 'entities '())
+  #:rules (hash
+    'text_link  (list (color (hex "#4B8FCA")) (underline))
+    'code       (list (family "Inter") (color (hex "#BFD4E7")))
+
+    'blockquote (lambda (inner)
+      (node (style (flex-row) (gap (px 8)))
+        (node (style (width (px 3)))
+          (shape (rounded-rect (px 2)) (fill (solid (hex "#4ECDC4")))))
+        inner))
+
+    'pre        (list (family "Jetbrains Mono")
+                      (lambda (inner)
+                        (node (style (relative) (padding (px 8)))
+                          (node (style (absolute) (inset (px 0) (px 0) (px 0) (px 0)))
+                            (shape (rounded-rect (px 6)) (fill (solid (hex "#00000040")))))
+                          inner))))
+  (size 15)
+  (color (hex "#fff")))
+```
+
+A rule value is one of:
+
+| Value                                  | Meaning                                                          |
+|----------------------------------------|------------------------------------------------------------------|
+| `(list MOD ...)`                       | Styling. Replaces the default styling for that kind              |
+| `'()`                                  | No styling at all for that kind (clears the default)             |
+| `(lambda (inner) ...)`                 | Wrapper. Keeps the default styling                               |
+| `(list MOD ... (lambda (inner) ...))`  | Both: styling, then a wrapper                                    |
+
+> Entity kinds: `bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`,
+  `text_link`, `url`, `mention`, `text_mention`, `hashtag`, `cashtag`, `email`, `phone_number`,
+  `bot_command`, `blockquote`, `expandable_blockquote`, `custom_emoji`.
+  An unknown kind in `#:rules` is an error. An unknown kind in the data is ignored.
+
+Defaults:
+
+| Kinds                                                                                         | Default                          |
+|-----------------------------------------------------------------------------------------------|----------------------------------|
+| `bold`, `italic`, `underline`, `strikethrough`                                                | The matching style               |
+| `spoiler`                                                                                     | Marks the range as a spoiler     |
+| `code`, `pre`                                                                                 | Monospace font family            |
+| `text_link`, `url`, `mention`, `text_mention`, `hashtag`, `cashtag`, `email`, `phone_number`  | Underline                        |
+| `bot_command`, `blockquote`, `expandable_blockquote`, `custom_emoji`                          | None                             |
+
+Links and code have no default color. They inherit the text color, so set one in a rule.
+
+> Mods allowed in a list: `size`, `color`, `family`, `weight` (and its aliases such as
+  `bold`), `italic`, `underline`, `strikethrough`, `line-height` and `spoiler`. Mods that only
+  make sense for a whole text (`wrap`, `overflow-wrap`, `align`, `spoiler-feather`,
+  `letter-spacing`, `baseline-shift`) are an error inside a rule. Inside a rule, `(spoiler SYM)`
+  only marks the range as a spoiler. The drawing style still comes from the `(spoiler SYM)` mod on
+  the text itself.
+
+#### Wrappers
+
+A wrapper receives `inner`, the already-styled text (or node) for that entity's range, and
+returns the node that replaces it.
+
+- A wrapper is a block: it ends the current line and stands on its own. The text before and
+  after it is laid out in a column with it.
+- Wrappers nest. A `blockquote` containing a `pre` passes the `pre`'s node as part of its `inner`.
+- Entities that only partly overlap a wrapped entity are dropped. The outer one wins.
+- One newline directly next to a wrapped entity is not rendered. It is treated as the
+  separator between the block and the surrounding text.
+- Inline entities (`bold`, links and so on) keep working inside every wrapper.
+- A wrapper does not receive the entity's own data (such as a `pre` language) yet, only `inner`.
 
 ### `(shape KIND [MODS...])`
 

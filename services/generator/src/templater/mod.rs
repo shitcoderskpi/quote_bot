@@ -1,5 +1,5 @@
-mod types;
-mod functions;
+pub(crate) mod types;
+pub(crate) mod functions;
 pub mod image;
 
 use crate::primitives::node::Node;
@@ -640,27 +640,5 @@ mod tests {
     fn render_with_entities_code() {
         let node = render_entity("hello", "code", 0, 5);
         assert!(text_of!(node).spans[0].font_family.is_some());
-    }
-
-    #[test]
-    fn render_with_entities_bot_command() {
-        let node = render_entity("/start", "bot_command", 0, 6);
-        let span = &text_of!(node).spans[0];
-        assert!(span.paint.is_some());
-        assert!(!span.underline);
-    }
-
-    #[test]
-    fn render_with_entities_linkish() {
-        for (kind, content, offset, length) in [
-            ("text_link", "click here", 6, 4),
-            ("url", "http://a.com", 0, 12),
-            ("mention", "@user", 0, 5),
-        ] {
-            let node = render_entity(content, kind, offset, length);
-            let span = &text_of!(node).spans[0];
-            assert!(span.paint.is_some(), "{kind}: paint");
-            assert!(span.underline, "{kind}: underline");
-        }
     }
 }

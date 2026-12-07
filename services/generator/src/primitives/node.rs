@@ -3,6 +3,7 @@ use crate::primitives::shape::ShapeKind;
 use crate::primitives::text::RichText;
 use vello::peniko::ImageBrush;
 use std::sync::Arc;
+use steel::rvals::Custom;
 
 #[derive(Debug, Clone)]
 pub struct Style {
@@ -88,6 +89,8 @@ impl Node {
         self
     }
 }
+
+impl Custom for Node {}
 
 #[cfg(test)]
 mod tests {

@@ -3,6 +3,10 @@
 (define theme-code-family  "SF Mono")
 (define theme-code-color   (hex "#BFD4E7"))
 (define theme-forwarded-color (hex "#77BCFC"))
+(define theme-pre-bg       (hex "#0A0C0D"))
+(define theme-pre-bar      (hex "#BDD3E5"))
+(define theme-pre-header   (hex "#BDD3E573"))
+(define theme-pre-label    theme-pre-bar)
 
 ; From https://github.com/DrKLO/Telegram/blob/master/TMessagesProj/src/main/java/org/telegram/ui/ActionBar/MessageDrawable.java#L745
 (define tail-path
@@ -49,17 +53,17 @@
     #f
     (node (style (relative) (direction 'row) (align-items 'center) (justify-content 'center)
             (width (px 21)) (height (px 21)))
-        (if img
-          (image img (circle (px 21)))
-          (node (style (relative) (width (px 21)) (height (px 21))
-                  (direction 'row) (align-items 'center) (justify-content 'center))
-            (node (style (absolute) (inset (px 0) (px 0) (px 0) (px 0)))
-              (shape (circle)
-                (fill (linear-gradient
-                        (hex (get-payload m 'forwarded_avatar_color_top "#ddd"))
-                        (hex (get-payload m 'forwarded_avatar_color_bottom "#fff"))))))
-            (text (get-payload m 'forwarded_avatar_initials "CD")
-              (size (pt 7.5)) (color (hex "#ffffff")) (family "sans-serif") (bold)))))))
+      (if img
+        (image img (circle (px 21)))
+        (node (style (relative) (width (px 21)) (height (px 21))
+                (direction 'row) (align-items 'center) (justify-content 'center))
+          (node (style (absolute) (inset (px 0) (px 0) (px 0) (px 0)))
+            (shape (circle)
+              (fill (linear-gradient
+                      (hex (get-payload m 'forwarded_avatar_color_top "#ddd"))
+                      (hex (get-payload m 'forwarded_avatar_color_bottom "#fff"))))))
+          (text (get-payload m 'forwarded_avatar_initials "CD")
+            (size (pt 7.5)) (color (hex "#ffffff")) (family "sans-serif") (bold)))))))
 
 
 ;; "Forwarded from <name>" label, drawn above the message content
@@ -97,6 +101,62 @@
           (size (pt 13)) (color (status-color user-role))
           (family "sans-serif") (wrap #f))))))
 
+;; Placeholder until the hook can see the entity's language.
+(define pre-language-placeholder "code")
+
+;; Body background layer: starts right of the side bar, square on the left.
+(define (pre-body-layer paint)
+  (node (style (absolute) (inset (px 0) (px 0) (px 0) (px 6)))
+    (shape (rounded-rect (px 0) (px 6) (px 6) (px 0))
+      (fill (solid paint)))))
+
+;; Code block.
+(define (pre-block inner)
+  (node (style (relative) (direction 'column)
+          (margin-top (px 2)) (margin-bottom (px 2)))
+    ;; Bottom layer: whole container in the bar color. Its left sliver is
+    ;; the side bar, so the bar shares the container's exact corner radius.
+    (node (style (absolute) (inset (px 0) (px 0) (px 0) (px 0)))
+      (shape (rounded-rect (px 6)) (fill (solid theme-pre-bar))))
+
+    ;; Opaque bubble color first, so the translucent tint below doesn't
+    ;; blend with the bar color.
+    (pre-body-layer theme-bg-color)
+    (pre-body-layer theme-pre-bg)
+
+    ;; Header strip, in flow, starting right of the bar.
+    (node (style (relative) (direction 'row) (align-items 'center)
+            (height (px 22)) (margin-left (px 6))
+            (padding (px 0) (px 8) (px 0) (px 6)))
+      (node (style (absolute) (inset (px 0) (px 0) (px 0) (px 0)))
+        (shape (rounded-rect (px 0) (px 6) (px 0) (px 0))
+          (fill (solid theme-pre-header))))
+      (text pre-language-placeholder
+        (size (pt 10.5)) (color theme-pre-label)
+        (family "SF Pro Display") (bold)))
+
+    ;; Code body, in flow below the header.
+    (node (style (margin-top (px 8)) (margin-right (px 8))
+            (margin-bottom (px 8)) (margin-left (px 15)))
+      inner)))
+
+(define link-mods (list (color theme-link-color) (underline)))
+
+(define text-rules
+  (hash
+    'text_link    link-mods
+    'url          link-mods
+    'mention      link-mods
+    'text_mention link-mods
+    'hashtag      link-mods
+    'cashtag      link-mods
+    'email        link-mods
+    'phone_number link-mods
+    'bot_command  (list (color theme-link-color))
+    'code         (list (family theme-code-family) (color theme-code-color))
+    'pre          (list (family theme-code-family) (color theme-code-color)
+                        pre-block)))
+
 (define (render-message m)
   (define start? (get-payload m 'group_start #t))
   (define end?   (get-payload m 'group_end #t))
@@ -130,13 +190,11 @@
 
       (text (get-payload m 'content "")
         #:entities (get-payload m 'entities #f)
+        #:rules text-rules
         (size (pt 15))
         (overflow-wrap 'anywhere)
         (color (hex "#D8DFE5"))
-        (family "SF Pro Display")
-        (link-color theme-link-color)
-        (code-color theme-code-color)
-        (code-family theme-code-family)))))
+        (family "SF Pro Display")))))
 
 (%make-node
   (cons (style (flex-column) (align-items 'start))

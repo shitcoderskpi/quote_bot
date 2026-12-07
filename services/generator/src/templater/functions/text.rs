@@ -32,9 +32,6 @@ pub(super) fn register(engine: &mut Engine) {
     engine.register_fn("spoiler-feather", fn_spoiler_feather);
     engine.register_fn("letter-spacing", fn_letter_spacing);
     engine.register_fn("baseline-shift", fn_baseline_shift);
-    engine.register_fn("link-color", fn_link_color);
-    engine.register_fn("code-color", fn_code_color);
-    engine.register_fn("code-family", fn_code_family);
     engine.register_fn("line-height", fn_line_height);
     engine.register_fn("wrap", fn_wrap);
     engine.register_fn("overflow-wrap", fn_overflow_wrap);
@@ -61,28 +58,6 @@ fn fn_family(s: String) -> TextMod { TextMod::Family(s) }
 fn fn_weight(v: SchemeNumber) -> TextMod { Weight(parley::FontWeight::new(v.0 as f32)) }
 
 fn fn_italic() -> TextMod { TextMod::Italic }
-
-fn fn_link_color(val: SteelVal) -> Result<TextMod, String> {
-    if let Ok(c) = SteelColor::from_steelval(&val) {
-        Ok(TextMod::LinkBrush(Paint::solid(c.0)))
-    } else if let Ok(p) = SteelPaint::from_steelval(&val) {
-        Ok(TextMod::LinkBrush(p.0))
-    } else {
-        Err(format!("link-color: expected color or paint, got {:?}", val))
-    }
-}
-
-fn fn_code_color(val: SteelVal) -> Result<TextMod, String> {
-    if let Ok(c) = SteelColor::from_steelval(&val) {
-        Ok(TextMod::CodeBrush(Paint::solid(c.0)))
-    } else if let Ok(p) = SteelPaint::from_steelval(&val) {
-        Ok(TextMod::CodeBrush(p.0))
-    } else {
-        Err(format!("code-color: expected color or paint, got {:?}", val))
-    }
-}
-
-fn fn_code_family(s: String) -> TextMod { TextMod::CodeFamily(s) }
 
 fn fn_line_height(v: SchemeNumber) -> TextMod { TextMod::LineHeight(v.0 as f32) }
 
@@ -194,18 +169,6 @@ mod tests {
             TextMod::Wrap(b) => assert!(!b),
             _ => panic!("Expected Wrap"),
         }
-    }
-
-    #[test]
-    fn link_color_fn() {
-        let m = fn_link_color(SteelColor(vello::peniko::Color::WHITE.into()).into_steelval().unwrap());
-        assert!(matches!(m, Ok(TextMod::LinkBrush(_))));
-    }
-
-    #[test]
-    fn code_family_fn() {
-        let m = fn_code_family("Fira Code".to_string());
-        assert!(matches!(m, TextMod::CodeFamily(f) if f == "Fira Code"));
     }
 
     #[test]

@@ -153,6 +153,19 @@ SPOILER_MULTI_SECOND = (
 )
 SPOILER_MULTI_THIRD = "Third is short again."
 
+# Manual visual cases for Telegram's `pre` entity. The bot converts Telegram's
+# UTF-16 offsets to byte offsets before publishing them; these fixtures are
+# ASCII, so Python string lengths are also their byte lengths.
+PRE_BLOCK_CODE = (
+    "fn main() {\n"
+    '    let greeting = "hello, pre block";\n'
+    '    println!("{greeting}");\n'
+    "}"
+)
+PRE_BLOCK_BEFORE = "The following snippet should render as a block:\n"
+PRE_BLOCK_AFTER = "\nThat should sit below the block."
+PRE_BLOCK_UNICODE = 'print("héllo 🌍")'
+
 
 def build_tests() -> dict[str, FakeQuote]:
     return {
@@ -432,6 +445,55 @@ def build_tests() -> dict[str, FakeQuote]:
                     "type": "spoiler",
                     "offset": len("Hidden at the start, visible in the middle, "),
                     "length": len("hidden at the end"),
+                },
+            ],
+        ),
+        "pre_block": solo(
+            color_index=2,
+            username="Pre Block User",
+            content=PRE_BLOCK_CODE,
+            entities=[
+                {
+                    "type": "pre",
+                    "offset": 0,
+                    "length": len(PRE_BLOCK_CODE),
+                },
+            ],
+        ),
+        "pre_block_with_context": solo(
+            color_index=3,
+            username="Pre Block Context",
+            content=PRE_BLOCK_BEFORE + PRE_BLOCK_CODE + PRE_BLOCK_AFTER,
+            entities=[
+                {
+                    "type": "pre",
+                    "offset": len(PRE_BLOCK_BEFORE),
+                    "length": len(PRE_BLOCK_CODE),
+                },
+            ],
+        ),
+        "pre_block_dark": solo(
+            color_index=5,
+            username="Dark Pre Block",
+            content=PRE_BLOCK_BEFORE + PRE_BLOCK_CODE + PRE_BLOCK_AFTER,
+            entities=[
+                {
+                    "type": "pre",
+                    "offset": len(PRE_BLOCK_BEFORE),
+                    "length": len(PRE_BLOCK_CODE),
+                },
+            ],
+            theme="dark",
+        ),
+        "pre_block_unicode": solo(
+            color_index=6,
+            username="Unicode Pre Block",
+            content=PRE_BLOCK_UNICODE,
+            entities=[
+                {
+                    "type": "pre",
+                    "offset": 0,
+                    "length": len(PRE_BLOCK_UNICODE.encode("utf-8")),
                 },
             ],
         ),

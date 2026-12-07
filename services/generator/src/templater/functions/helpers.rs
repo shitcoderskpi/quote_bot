@@ -19,7 +19,7 @@ pub(super) fn symbol_str<'a>(val: &'a SteelVal, fn_name: &str) -> Result<Cow<'a,
 
 /// Flattens a rest-argument list into a slice of references. Void and `'()`
 /// count as empty lists, so `(fn)` and `(fn '())` are the same call.
-pub(super) fn steel_list_to_vec(val: &SteelVal) -> Result<SmallVec<[&SteelVal; 8]>, SteelErr> {
+pub(crate) fn steel_list_to_vec(val: &SteelVal) -> Result<SmallVec<[&SteelVal; 8]>, SteelErr> {
     match val {
         SteelVal::ListV(l) => Ok(l.iter().collect()),
         SteelVal::Void => Ok(SmallVec::new()),
