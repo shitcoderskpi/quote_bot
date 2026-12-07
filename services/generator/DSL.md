@@ -15,17 +15,22 @@ Each section below corresponds to a module in `src/templater/functions/`:
 [nodes](src/templater/functions/nodes.rs), [style](src/templater/functions/style.rs),
 [text](src/templater/functions/text.rs), [entities](src/templater/functions/entities.rs).
 
+**Contents:** [Payload](#payload) · [Units](#units) · [Colors](#colors) · [Paints](#paints) ·
+[Shapes](#shapes) · [Nodes](#node-constructors) · [Text](#text-content-mods) ·
+[Entity rules](#entity-rules) · [Style](#style)
+
 ---
 
 ## Payload
 
-The quote data is available as the `payload` hash. Access a key with:
+The quote data is bound to the global `payload` hash. Read a key with:
 
 ```scheme
-(get-payload 'key default-value)
+(get-payload HASH 'key default-value)
 ```
 
-Missing keys evaluate to the given default instead of raising an error.
+Missing keys evaluate to the given default instead of raising an error. Messages are hashes
+too, so inside a per-message function the call looks like `(get-payload m 'username "")`.
 
 ### Top-level keys
 
@@ -42,7 +47,7 @@ Missing keys evaluate to the given default instead of raising an error.
 | `user_status`         | string | Author's status; **absent if the user has none**                                   |
 | `user_role`           | string | Author's role (`"member"`, `"administrator"`, `"creator"`, ...); **may be absent** |
 | `content`             | string | Message text                                                                       |
-| `entities`            | list   | Telegram rich-text entities for `content`; may be empty                            |
+| `entities`            | list   | Rich-text entities for `content`; may be empty (see [Entities](#entities))         |
 | `image`               | string | Avatar photo, JPEG; **absent when the user has no photo**                          |
 | `avatar_initials`     | string | Initials derived from `username` (up to two, upper-case)                           |
 | `avatar_color_top`    | string | Avatar gradient top color (hex, derived from the peer color index)                 |
@@ -75,6 +80,29 @@ can therefore detect and render a forward origin with a default value:
   #f
   (text "Forwarded from" (size (pt 13))))
 ```
+
+### Entities
+
+Each item of `entities` describes one formatted range of `content`:
+
+| Field    | Description                                                           |
+|----------|-----------------------------------------------------------------------|
+| `type`   | Entity kind, such as `"bold"` or `"pre"` (see [kinds](#entity-kinds)) |
+| `offset` | Start of the range, in **bytes** from the start of `content`          |
+| `length` | Length of the range, in **bytes**                                     |
+
+> [!IMPORTANT]
+> The generator expects **byte offsets into the UTF-8 `content`**, not character counts and not
+> UTF-16 code units. Telegram's Bot API reports offsets in UTF-16 code units, so whatever
+> produces the payload has to convert them first. Text with emoji or non-Latin letters is where
+> a wrong unit shows up: formatting lands a few characters off. `(string-byte-length S)` is
+> available to templates for building or checking offsets.
+
+Entities are sanitized once before rendering:
+
+- A range that runs past the end of the text is clamped to it.
+- Empty ranges, and ranges that start or end inside a multibyte character, are dropped.
+- Entities of an unknown kind are ignored.
 
 ## Units
 
@@ -125,15 +153,15 @@ can therefore detect and render a forward origin with a default value:
 
 ## Shapes
 
-| Call                         | Description                                        |
-|------------------------------|----------------------------------------------------|
-| `(circle)`                   | Circle (inscribed in the node's box)               |
-| `(circle DIM)`               | Circle with explicit diameter                      |
-| `(circle DIM DIM)`           | Ellipse with explicit width and height             |
-| `(rect)`                     | Rectangle with sharp corners                       |
-| `(rounded-rect DIM)`         | Rectangle with uniform corner radius.              |
-| `(rounded-rect TL TR BR BL)` | Per-corner radii.                                  |
-| `(svg-path STR)`             | Arbitrary SVG path data.                           |
+| Call                         | Description                            |
+|------------------------------|----------------------------------------|
+| `(circle)`                   | Circle (inscribed in the node's box)   |
+| `(circle DIM)`               | Circle with explicit diameter          |
+| `(circle DIM DIM)`           | Ellipse with explicit width and height |
+| `(rect)`                     | Rectangle with sharp corners           |
+| `(rounded-rect DIM)`         | Rectangle with uniform corner radius.  |
+| `(rounded-rect TL TR BR BL)` | Per-corner radii.                      |
+| `(svg-path STR)`             | Arbitrary SVG path data.               |
 
 All forms without a size are laid out by the node's box; explicit sizes set the
 clip/layout dimensions when used as an image clip shape.
@@ -146,8 +174,8 @@ Creates a layout node. First arg can be a `style`; remaining args are child node
 
 ```scheme
 (node (style (flex-row) (gap (px 10)))
-  (text "Hello" (size 16))
-  (text "World" (size 16)))
+  (text "Hello" (size (pt 16)))
+  (text "World" (size (pt 16))))
 ```
 
 Children that evaluate to `void` or `'()` are silently skipped.
@@ -155,13 +183,18 @@ Children that evaluate to `void` or `'()` are silently skipped.
 A `node` with no explicit `style` uses default flex layout. A single non-group child is
 unwrapped, so `(node (style ...) (shape ...))` is a styled shape node, not a group around it.
 
+> [!WARNING]
+> A node, style or text value can be placed in the tree **once**. Placing the same value a second
+> time gives an empty node. To reuse a piece of layout, wrap it in a function and call it each time:
+> `(define (bar) (node ...))`. The same applies to the `inner` value a wrapper receives.
+
 ### `(text CONTENT [MODS...])`
 
 Creates a text node. First arg is the string content; remaining args are text modifiers.
 
 ```scheme
 (text "Hello world"
-  (size 15)
+  (size (pt 15))
   (color (hex "#000"))
   (family "Inter")
   (weight 700)
@@ -179,17 +212,20 @@ Creates a text node. First arg is the string content; remaining args are text mo
 | `(italic)`              | Sets italic font style                                                     |
 | `(underline)`           | Adds an underline                                                          |
 | `(strikethrough)`       | Adds a strikethrough                                                       |
-| `(link-color C)`        | Sets color for links                                                       |
+| `(line-height N)`       | Sets relative line height                                                  |
 | `(wrap BOOL)`           | Sets whether text should wrap (`#t` or `#f`)                               |
 | `(overflow-wrap SYM)`   | `'normal`, `'anywhere`, `'break-word`                                      |
 | `(align SYM)`           | `'start`, `'center`, `'end`, `'justify`                                    |
 | `(spoiler SYM)`         | Spoiler style: `'none`, `'tg-masked`, `'tg-overlay`, `'redacted`, `'faded` |
 | `(spoiler-feather DIM)` | Width of the fade at the edges of a spoiler. `0` keeps hard edges.         |
-| `(letter-spacing DIM)`  | Extra space between letters, in                                            |
-| `(baseline-shift DIM)`  | Moves the text up (positive) or down (negative), in                        |
+| `(letter-spacing DIM)`  | Extra space between letters, in pixels                                     |
+| `(baseline-shift DIM)`  | Moves the text up (positive) or down (negative), in pixels                 |
 
 Weight aliases: `(thin)` 100, `(extra-light)` 200, `(light)` 300, `(regular)` 400,
 `(medium)` 500, `(semi-bold)` 600, `(bold)` 700, `(extra-bold)` 800, `(black)` 900.
+
+Link and code colors are not text modifiers. They are set per entity kind with
+[entity rules](#entity-rules).
 
 #### Spoiler styles
 
@@ -211,78 +247,122 @@ renders the same way.
 hard edge. A spoiler that continues on the next line is not feathered at the line break,
 because that is not a real spoiler boundary.
 
-### Apply Telegram richtext entities to a text
-Tell the engine that this text field is the one getting Telegram entities, using a keyword
-parameter after the content string:
+### Applying entities to a text
+
+Pass the message's entities with the `#:entities` keyword, after the content string:
+
 ```scheme
-(text "Hello world" #:entities (get-payload 'entities '())
-  (size 15)
+(text (get-payload m 'content "")
+  #:entities (get-payload m 'entities '())
+  (size (pt 15))
   (color (hex "#000"))
-  (family "Inter")
-  (weight 700)
-  (align 'center))
+  (family "Inter"))
 ```
+
+Without `#:rules`, every entity kind gets its [default styling](#defaults). Offsets are byte
+offsets, see [Entities](#entities).
 
 ### Entity rules
 
-Entities are styled by rules: a hash from entity kind to what it looks like. Pass it with
-`#:rules`.
+Entities are styled by a **rule set**, built once with `(rules ...)` and passed with
+`#:rules`. A rule set is validated and compiled when it is created, so define it at the
+top level of the template, not inside per-message code.
 
 ```scheme
-(text (get-payload 'content "")
-  #:entities (get-payload 'entities '())
-  #:rules (hash
-    'text_link  (list (color (hex "#4B8FCA")) (underline))
-    'code       (list (family "Inter") (color (hex "#BFD4E7")))
-
-    'blockquote (lambda (inner)
+(define base
+  (rules
+    (on 'links      #:style (list (color (hex "#4B8FCA"))))
+    (on 'code       #:replace (list (family "Inter") (color (hex "#BFD4E7"))))
+    (on 'hashtag    #:replace '())
+    (on 'blockquote #:block (lambda (inner)
       (node (style (flex-row) (gap (px 8)))
         (node (style (width (px 3)))
           (shape (rounded-rect (px 2)) (fill (solid (hex "#4ECDC4")))))
-        inner))
+        inner)))))
 
-    'pre        (list (family "Jetbrains Mono")
-                      (lambda (inner)
-                        (node (style (relative) (padding (px 8)))
-                          (node (style (absolute) (inset (px 0) (px 0) (px 0) (px 0)))
-                            (shape (rounded-rect (px 6)) (fill (solid (hex "#00000040")))))
-                          inner))))
-  (size 15)
+(text (get-payload m 'content "")
+  #:entities (get-payload m 'entities '())
+  #:rules base
+  (size (pt 15))
   (color (hex "#fff")))
 ```
 
-A rule value is one of:
+#### `(on SELECTOR option ...)`
 
-| Value                                  | Meaning                                                          |
-|----------------------------------------|------------------------------------------------------------------|
-| `(list MOD ...)`                       | Styling. Replaces the default styling for that kind              |
-| `'()`                                  | No styling at all for that kind (clears the default)             |
-| `(lambda (inner) ...)`                 | Wrapper. Keeps the default styling                               |
-| `(list MOD ... (lambda (inner) ...))`  | Both: styling, then a wrapper                                    |
+| Option           | Meaning                                                                            |
+|------------------|------------------------------------------------------------------------------------|
+| `#:style MODS`   | Append `MODS` to what the kind has so far (the defaults come first)                |
+| `#:replace MODS` | Discard everything the kind has so far and use `MODS`. `'()` means no styling.     |
+| `#:block PROC`   | Wrapper `(lambda (inner) ...)`; makes the kind a block (see [Wrappers](#wrappers)) |
 
-> Entity kinds: `bold`, `italic`, `underline`, `strikethrough`, `spoiler`, `code`, `pre`,
-  `text_link`, `url`, `mention`, `text_mention`, `hashtag`, `cashtag`, `email`, `phone_number`,
-  `bot_command`, `blockquote`, `expandable_blockquote`, `custom_emoji`.
-  An unknown kind in `#:rules` is an error. An unknown kind in the data is ignored.
+`#:style` and `#:replace` are mutually exclusive. `#:block` combines with either.
 
-Defaults:
+A selector is a kind symbol (`'pre`), a group name (`'links`), or a list mixing both
+(`'(url mention bold)`).
 
-| Kinds                                                                                         | Default                          |
-|-----------------------------------------------------------------------------------------------|----------------------------------|
-| `bold`, `italic`, `underline`, `strikethrough`                                                | The matching style               |
-| `spoiler`                                                                                     | Marks the range as a spoiler     |
-| `code`, `pre`                                                                                 | Monospace font family            |
-| `text_link`, `url`, `mention`, `text_mention`, `hashtag`, `cashtag`, `email`, `phone_number`  | Underline                        |
-| `bot_command`, `blockquote`, `expandable_blockquote`, `custom_emoji`                          | None                             |
+#### Entity kinds
 
-Links and code have no default color. They inherit the text color, so set one in a rule.
+| Kind                                                           | Meaning                 |
+|----------------------------------------------------------------|-------------------------|
+| `bold` `italic` `underline` `strikethrough`                    | Inline formatting       |
+| `spoiler`                                                      | Hidden text             |
+| `code`, `pre`                                                  | Inline code, code block |
+| `text_link`, `url`, `email`, `phone_number`                    | Links                   |
+| `mention`, `text_mention`, `hashtag`, `cashtag`, `bot_command` | Mentions and tags       |
+| `blockquote`, `expandable_blockquote`                          | Quotes                  |
+| `custom_emoji`                                                 | Custom emoji            |
 
-> Mods allowed in a list: `size`, `color`, `family`, `weight` (and its aliases such as
-  `bold`), `italic`, `underline`, `strikethrough`, `line-height` and `spoiler`. Mods that only
-  make sense for a whole text (`wrap`, `overflow-wrap`, `align`, `spoiler-feather`,
-  `letter-spacing`, `baseline-shift`) are an error inside a rule. Inside a rule, `(spoiler SYM)`
-  only marks the range as a spoiler. The drawing style still comes from the `(spoiler SYM)` mod on
-  the text itself.
+#### Groups
+
+| Group        | Kinds                                                                                        |
+|--------------|----------------------------------------------------------------------------------------------|
+| `links`      | `url`, `text_link`, `mention`, `text_mention`, `hashtag`, `cashtag`, `email`, `phone_number` |
+| `mono`       | `code`, `pre`                                                                                |
+| `quotes`     | `blockquote`, `expandable_blockquote`                                                        |
+| `blocks`     | `pre`, `blockquote`, `expandable_blockquote`                                                 |
+| `inline-fmt` | `bold`, `italic`, `underline`, `strikethrough`                                               |
+| `all`        | every kind                                                                                   |
+
+> [!NOTE]
+> Unknown kinds and groups in a rule are an error with a "did you mean" hint. An unknown kind in
+> the *data* is ignored.
+
+#### `(rules ITEM ...)`
+
+Items are `(on ...)` results or other rule sets. They apply left to right, so later items
+win, and merging is just listing:
+
+```scheme
+(define dark  (rules base (on 'links #:style (list (color (hex "#8ab4f8"))))))
+(define light (rules base (on 'links #:style (list (color (hex "#0a58ca"))))))
+```
+
+Pick the rule set by theme: `(if (equal? (get-payload payload 'theme "dark") "dark") dark light)`.
+
+#### Defaults
+
+Before any rule applies:
+
+| Kinds                                       | Default                      |
+|---------------------------------------------|------------------------------|
+| `bold` `italic` `underline` `strikethrough` | The matching style           |
+| `spoiler`                                   | Marks the range as a spoiler |
+| `code`, `pre`                               | Monospace font family        |
+| every link-like kind (`links` group)        | Underline                    |
+| `bot_command`, quotes, `custom_emoji`       | None                         |
+
+Links and code have no default color. They inherit the text color, so set one with a rule.
+
+#### Allowed modifiers
+
+`#:style` and `#:replace` accept: `size`, `color`, `family`, `weight` (and its aliases such as
+`bold`), `italic`, `underline`, `strikethrough`, `line-height` and `spoiler`.
+
+Modifiers that only make sense for a whole text (`wrap`, `overflow-wrap`, `align`,
+`spoiler-feather`, `letter-spacing`, `baseline-shift`) are an error in a rule.
+
+Inside a rule, `(spoiler SYM)` only marks the range as a spoiler. How spoilers are drawn
+still comes from the `(spoiler SYM)` modifier on the text itself.
 
 #### Wrappers
 
@@ -323,7 +403,7 @@ Creates an image node from a JPEG image (only!). Optionally specify a clip shape
 A clip shape with explicit dimensions also sizes the node.
 
 ```scheme
-(image (get-payload 'image "") (circle))
+(image (get-payload m 'image "") (circle))
 ```
 
 An empty or absent image produces an empty node, so a template can use it unconditionally.
@@ -421,9 +501,10 @@ Zero-argument shorthands for common style modifiers. Use interchangeably with th
 
 ## Misc
 
-| Call                     | Description                                            |
-|--------------------------|--------------------------------------------------------|
-| `(string-byte-length S)` | Byte length of a string (not character count).         |
+| Call                     | Description                                    |
+|--------------------------|------------------------------------------------|
+| `(string-byte-length S)` | Byte length of a string (not character count). |
 
 ## Full Example
-See [dark](templates/dark.scm) or [light](templates/light.scm) templates.
+
+See the [dark](templates/dark.scm) and [light](templates/light.scm) templates.

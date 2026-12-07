@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::templater::types::SteelColor;
 use steel::steel_vm::engine::Engine;
 use steel::steel_vm::register_fn::RegisterFn;

@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 use std::{fmt, mem::MaybeUninit, ops::Deref};

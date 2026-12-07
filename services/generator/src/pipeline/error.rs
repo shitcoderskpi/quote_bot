@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Classification of pipeline failures into user-facing errors and internal ones.
 //!
 //! A failed job still produces a `ResultImage` with the `error` outcome, so the

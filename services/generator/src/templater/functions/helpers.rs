@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use std::borrow::Cow;
 use smallvec::SmallVec;
 use steel::rerrs::ErrorKind;

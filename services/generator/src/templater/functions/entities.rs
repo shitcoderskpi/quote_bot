@@ -1,18 +1,24 @@
-use super::helpers::steel_list_to_vec;
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use super::helpers::{steel_list_to_vec, symbol_str};
 use crate::primitives::text::{RichText, SpoilerStyle, Span};
 use crate::proto::quote::Entity;
 use crate::templater::types::{SchemeRichText, TextEntities, TextMod};
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 use steel::SteelErr;
 use steel::rerrs::ErrorKind;
-use steel::rvals::{FromSteelVal, IntoSteelVal, SteelVal};
+use steel::rvals::{Custom, FromSteelVal, IntoSteelVal, SteelVal};
 use steel::steel_vm::engine::Engine;
 use steel::steel_vm::register_fn::RegisterFn;
 
 pub(super) fn register(engine: &mut Engine) {
+    engine.register_fn("%make-plain-text", fn_make_plain_text);
     engine.register_fn("%make-text-pieces", fn_make_text_pieces);
+    engine.register_fn("%compile-rules", fn_compile_rules);
+    engine.register_fn("%expand-kinds", fn_expand_kinds);
 }
 
 macro_rules! entity_kinds {
@@ -22,6 +28,8 @@ macro_rules! entity_kinds {
 
         impl EntityKind {
             pub const NAMES: &'static [&'static str] = &[$($name),*];
+            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
+            pub const COUNT: usize = Self::ALL.len();
 
             pub fn parse(s: &str) -> Option<Self> {
                 match s { $($name => Some(Self::$variant),)* _ => None }
@@ -30,6 +38,9 @@ macro_rules! entity_kinds {
             pub fn name(self) -> &'static str {
                 match self { $(Self::$variant => $name),* }
             }
+
+            pub const fn index(self) -> usize { self as usize }
+            pub const fn bit(self) -> u32 { 1u32 << (self as u32) }
         }
     };
 }
@@ -56,88 +67,181 @@ entity_kinds! {
     CustomEmoji => "custom_emoji",
 }
 
-fn kind_name(v: &SteelVal) -> Option<String> {
-    match v {
-        SteelVal::SymbolV(s) | SteelVal::StringV(s) => Some(s.to_string()),
-        _ => None,
-    }
-}
+const _: () = assert!(EntityKind::COUNT <= 32);
 
-pub(crate) struct Rules {
-    styles: HashMap<EntityKind, Vec<TextMod>>,
-    blocks: HashSet<EntityKind>,
-}
-
-fn default_styles() -> HashMap<EntityKind, Vec<TextMod>> {
+pub const GROUPS: &[(&str, &[EntityKind])] = {
     use EntityKind::*;
-    let link = || vec![TextMod::Underline];
-    let mono = || vec![TextMod::Family("monospace".into())];
-    HashMap::from([
-        (Bold, vec![TextMod::Weight(parley::FontWeight::BOLD)]),
-        (Italic, vec![TextMod::Italic]),
-        (Underline, vec![TextMod::Underline]),
-        (Strikethrough, vec![TextMod::Strikethrough]),
-        (Spoiler, vec![TextMod::SpoilerStyle(SpoilerStyle::default())]),
-        (Code, mono()),
-        (Pre, mono()),
-        (TextLink, link()),
-        (Url, link()),
-        (Mention, link()),
-        (TextMention, link()),
-        (Hashtag, link()),
-        (Cashtag, link()),
-        (Email, link()),
-        (PhoneNumber, link()),
-    ])
-}
+    &[
+        ("links", &[Url, TextLink, Mention, TextMention, Hashtag, Cashtag, Email, PhoneNumber]),
+        ("mono", &[Code, Pre]),
+        ("quotes", &[Blockquote, ExpandableBlockquote]),
+        ("blocks", &[Pre, Blockquote, ExpandableBlockquote]),
+        ("inline-fmt", &[Bold, Italic, Underline, Strikethrough]),
+        ("all", EntityKind::ALL),
+    ]
+};
 
 fn rule_err(msg: String) -> SteelErr {
     SteelErr::new(ErrorKind::BadSyntax, msg)
 }
 
+fn is_true(v: &SteelVal) -> bool {
+    matches!(v, SteelVal::BoolV(true))
+}
+
+type Styles = [Vec<TextMod>; EntityKind::COUNT];
+
+fn default_styles() -> Styles {
+    use EntityKind::*;
+    let mut s: Styles = std::array::from_fn(|_| Vec::new());
+    let link = || vec![TextMod::Underline];
+    let mono = || vec![TextMod::Family("monospace".into())];
+    s[Bold.index()] = vec![TextMod::Weight(parley::FontWeight::BOLD)];
+    s[Italic.index()] = vec![TextMod::Italic];
+    s[Underline.index()] = vec![TextMod::Underline];
+    s[Strikethrough.index()] = vec![TextMod::Strikethrough];
+    s[Spoiler.index()] = vec![TextMod::SpoilerStyle(SpoilerStyle::default())];
+    s[Code.index()] = mono();
+    s[Pre.index()] = mono();
+    for k in [TextLink, Url, Mention, TextMention, Hashtag, Cashtag, Email, PhoneNumber] {
+        s[k.index()] = link();
+    }
+    s
+}
+
+pub(crate) struct Rules {
+    styles: [Box<[TextMod]>; EntityKind::COUNT],
+    blocks: u32,
+}
+
 impl Rules {
-    pub(crate) fn new(blocks: &[EntityKind]) -> Self {
-        Rules { styles: default_styles(), blocks: blocks.iter().copied().collect() }
+    pub(crate) fn with_blocks(blocks: &[EntityKind]) -> Self {
+        Rules {
+            styles: default_styles().map(Vec::into_boxed_slice),
+            blocks: blocks.iter().fold(0, |m, k| m | k.bit()),
+        }
     }
 
-    fn from_steel(triples: &SteelVal) -> Result<Self, SteelErr> {
-        let mut rules = Rules::new(&[]);
+    #[inline]
+    fn style(&self, k: EntityKind) -> &[TextMod] {
+        &self.styles[k.index()]
+    }
 
-        for triple in steel_list_to_vec(triples)? {
-            let parts = steel_list_to_vec(triple)?;
-            let [kind, mods, block] = parts.as_slice() else {
-                return Err(rule_err("text: malformed rule".into()));
-            };
+    #[inline]
+    fn is_block(&self, k: EntityKind) -> bool {
+        self.blocks & k.bit() != 0
+    }
+}
 
-            let name = kind_name(kind)
-                .ok_or_else(|| rule_err(format!("text: rule key must be a symbol, got {:?}", kind)))?;
-            let kind = EntityKind::parse(&name).ok_or_else(|| {
-                rule_err(format!(
-                    "text: unknown entity kind '{}' in #:rules (known: {})",
-                    name,
-                    EntityKind::NAMES.join(", ")
-                ))
-            })?;
+#[derive(Clone)]
+pub struct SchemeRules(pub(crate) Arc<Rules>);
+impl Custom for SchemeRules {}
 
-            if !matches!(**mods, SteelVal::BoolV(false)) {
-                let parsed = steel_list_to_vec(mods)?
-                    .iter()
-                    .map(|m| TextMod::from_steelval(m))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if parsed.iter().any(|m| !m.apply_span(&mut Span::new(0..0), 0.0)) {
-                    return Err(rule_err(format!(
-                        "text: rule for '{}' contains a mod that cannot apply to a span",
-                        name
-                    )));
-                }
-                rules.styles.insert(kind, parsed);
-            }
-            if matches!(**block, SteelVal::BoolV(true)) {
-                rules.blocks.insert(kind);
+fn compile_rules(entries: &SteelVal) -> Result<Rules, SteelErr> {
+    let mut styles = default_styles();
+    let mut blocks = 0u32;
+
+    for entry in steel_list_to_vec(entries)? {
+        let parts = steel_list_to_vec(entry)?;
+        let [kind, mods, replace, block] = parts.as_slice() else {
+            return Err(rule_err("rules: malformed entry".into()));
+        };
+
+        let name = symbol_str(kind, "rules")?;
+        let kind = EntityKind::parse(&name).ok_or_else(|| unknown_selector(&name))?;
+
+        let parsed = steel_list_to_vec(mods)?
+            .iter()
+            .map(|m| TextMod::from_steelval(m))
+            .collect::<Result<Vec<_>, _>>()?;
+        if parsed.iter().any(|m| !m.apply_span(&mut Span::new(0..0), 0.0)) {
+            return Err(rule_err(format!(
+                "rules: rule for '{}' contains a mod that cannot apply to a span",
+                kind.name()
+            )));
+        }
+
+        let slot = &mut styles[kind.index()];
+        if is_true(replace) {
+            *slot = parsed;
+        } else {
+            slot.extend(parsed);
+        }
+        if is_true(block) {
+            blocks |= kind.bit();
+        }
+    }
+
+    Ok(Rules { styles: styles.map(Vec::into_boxed_slice), blocks })
+}
+
+fn fn_compile_rules(entries: SteelVal) -> Result<SchemeRules, SteelErr> {
+    compile_rules(&entries).map(|r| SchemeRules(Arc::new(r)))
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let sub = prev[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = sub.min(prev[j] + 1).min(cur[j - 1] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn unknown_selector(name: &str) -> SteelErr {
+    let best = EntityKind::NAMES
+        .iter()
+        .chain(GROUPS.iter().map(|(n, _)| n))
+        .map(|c| (edit_distance(name, c), c))
+        .min_by_key(|(d, _)| *d);
+    let hint = match best {
+        Some((d, c)) if d <= (name.len() / 3).max(2) => format!(" Did you mean '{c}'?"),
+        _ => String::new(),
+    };
+    rule_err(format!(
+        "rules: unknown entity kind or group '{}'.{} Kinds: {}. Groups: {}",
+        name,
+        hint,
+        EntityKind::NAMES.join(", "),
+        GROUPS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "),
+    ))
+}
+
+fn expand_selector(name: &str, out: &mut Vec<EntityKind>) -> Result<(), SteelErr> {
+    if let Some(k) = EntityKind::parse(name) {
+        out.push(k);
+    } else if let Some((_, g)) = GROUPS.iter().find(|(n, _)| *n == name) {
+        out.extend_from_slice(g);
+    } else {
+        return Err(unknown_selector(name));
+    }
+    Ok(())
+}
+
+fn fn_expand_kinds(sel: SteelVal) -> Result<SteelVal, SteelErr> {
+    let mut kinds = Vec::new();
+    match &sel {
+        SteelVal::ListV(_) => {
+            for item in steel_list_to_vec(&sel)? {
+                expand_selector(&symbol_str(item, "on")?, &mut kinds)?;
             }
         }
-        Ok(rules)
+        other => expand_selector(&symbol_str(other, "on")?, &mut kinds)?,
     }
+    if kinds.is_empty() {
+        return Err(rule_err("on: empty selector".into()));
+    }
+    kinds
+        .into_iter()
+        .map(|k| SteelVal::SymbolV(k.name().into()))
+        .collect::<Vec<_>>()
+        .into_steelval()
 }
 
 #[derive(Clone)]
@@ -248,12 +352,15 @@ pub(crate) fn split(text: &str, template: &RichText, rules: &Rules, ents: &[Enti
 
     let styled = resolved
         .iter()
-        .filter_map(|r| rules.styles.get(&r.kind).map(|m| (m.as_slice(), r.range.clone())))
+        .filter_map(|r| {
+            let m = rules.style(r.kind);
+            (!m.is_empty()).then(|| (m, r.range.clone()))
+        })
         .collect();
 
     let mut blocks: Vec<Resolved> = resolved
         .iter()
-        .filter(|r| rules.blocks.contains(&r.kind))
+        .filter(|r| rules.is_block(r.kind))
         .cloned()
         .collect();
     blocks.sort_by_key(|b| (b.range.start, Reverse(b.range.end)));
@@ -287,24 +394,34 @@ fn item_to_steel(item: Item) -> Result<SteelVal, SteelErr> {
     vec![tag, payload].into_steelval()
 }
 
+fn content_str(content: &SteelVal) -> Result<&str, SteelErr> {
+    match content {
+        SteelVal::StringV(s) => Ok(s.as_str()),
+        other => Err(SteelErr::new(
+            ErrorKind::TypeMismatch,
+            format!("text: first argument must be a string, got {:?}", other),
+        )),
+    }
+}
+
+fn fn_make_plain_text(content: SteelVal, mods: SteelVal) -> Result<SteelVal, SteelErr> {
+    let text = content_str(&content)?;
+    let mut rich = build_template(&mods)?;
+    rich.text = text.to_owned();
+    SchemeRichText(rich).into_steelval()
+}
+
 fn fn_make_text_pieces(
     content: SteelVal,
     mods: SteelVal,
     entities: Option<TextEntities>,
-    rules: SteelVal,
+    rules: SchemeRules,
 ) -> Result<SteelVal, SteelErr> {
-    let SteelVal::StringV(s) = content else {
-        return Err(SteelErr::new(
-            ErrorKind::TypeMismatch,
-            format!("text: first argument must be a string, got {:?}", content),
-        ));
-    };
-    let text: &str = &s;
-    let rules = Rules::from_steel(&rules)?;
+    let text = content_str(&content)?;
     let template = build_template(&mods)?;
     let entities = entities.unwrap_or_default();
 
-    split(text, &template, &rules, entities.as_slice())
+    split(text, &template, &rules.0, entities.as_slice())
         .into_iter()
         .map(item_to_steel)
         .collect::<Result<Vec<_>, _>>()?
@@ -320,10 +437,6 @@ mod tests {
         Entity { r#type: kind.to_string(), offset: offset as _, length: length as _ }
     }
 
-    fn rules(blocks: &[EntityKind]) -> Rules {
-        Rules::new(blocks)
-    }
-
     fn show(items: &[Item]) -> String {
         items
             .iter()
@@ -335,8 +448,23 @@ mod tests {
     }
 
     fn run(text: &str, ents: Vec<Entity>, blocks: &[EntityKind]) -> Vec<Item> {
-        split(text, &RichText::plain(""), &rules(blocks), &ents)
+        split(text, &RichText::plain(""), &Rules::with_blocks(blocks), &ents)
     }
+
+    fn entry(kind: &str, mods: Vec<TextMod>, replace: bool, block: bool) -> SteelVal {
+        make_steel_list(vec![
+            SteelVal::SymbolV(kind.into()),
+            make_steel_list(mods.into_iter().map(|m| m.into_steelval().unwrap()).collect()),
+            SteelVal::BoolV(replace),
+            SteelVal::BoolV(block),
+        ])
+    }
+
+    fn compile(entries: Vec<SteelVal>) -> Result<Rules, SteelErr> {
+        compile_rules(&make_steel_list(entries))
+    }
+
+    // --- splitting ---
 
     #[test]
     fn no_blocks_is_single_piece_with_spans() {
@@ -398,35 +526,87 @@ mod tests {
     }
 
     #[test]
-    fn unknown_rule_key_is_an_error() {
-        let triple = make_steel_list(vec![
-            SteelVal::SymbolV("blockqoute".into()),
-            SteelVal::BoolV(false),
-            SteelVal::BoolV(true),
-        ]);
-        assert!(Rules::from_steel(&make_steel_list(vec![triple])).is_err());
+    fn byte_offsets_with_multibyte_text() {
+        // "Привіт " is 13 bytes; "bold" starts at byte 13.
+        let out = run("Привіт bold", vec![ent("bold", 13, 4)], &[]);
+        let Item::Plain(r) = &out[0] else { panic!() };
+        assert_eq!(r.spans[0].range, 13..17);
+    }
+
+    // --- rules compilation ---
+
+    #[test]
+    fn style_extends_defaults() {
+        let r = compile(vec![entry("text_link", vec![TextMod::Italic], false, false)]).unwrap();
+        // default underline + appended italic
+        assert_eq!(r.style(EntityKind::TextLink).len(), 2);
+    }
+
+    #[test]
+    fn replace_discards_defaults() {
+        let r = compile(vec![entry("text_link", vec![TextMod::Italic], true, false)]).unwrap();
+        assert_eq!(r.style(EntityKind::TextLink).len(), 1);
+    }
+
+    #[test]
+    fn empty_replace_clears_default_styles() {
+        let r = compile(vec![entry("text_link", vec![], true, false)]).unwrap();
+        assert!(r.style(EntityKind::TextLink).is_empty());
+    }
+
+    #[test]
+    fn later_entries_win_in_order() {
+        let r = compile(vec![
+            entry("url", vec![TextMod::Italic], true, false),
+            entry("url", vec![TextMod::Strikethrough], false, false),
+        ])
+            .unwrap();
+        assert_eq!(r.style(EntityKind::Url).len(), 2);
+        assert!(matches!(r.style(EntityKind::Url)[1], TextMod::Strikethrough));
     }
 
     #[test]
     fn bare_wrapper_keeps_default_styles() {
-        let triple = make_steel_list(vec![
-            SteelVal::SymbolV("pre".into()),
-            SteelVal::BoolV(false),
-            SteelVal::BoolV(true),
-        ]);
-        let r = Rules::from_steel(&make_steel_list(vec![triple])).unwrap();
-        assert!(r.blocks.contains(&EntityKind::Pre));
-        assert!(r.styles.contains_key(&EntityKind::Pre));
+        let r = compile(vec![entry("pre", vec![], false, true)]).unwrap();
+        assert!(r.is_block(EntityKind::Pre));
+        assert!(!r.style(EntityKind::Pre).is_empty());
     }
 
     #[test]
-    fn empty_mod_list_clears_default_styles() {
-        let triple = make_steel_list(vec![
-            SteelVal::SymbolV("text_link".into()),
-            make_steel_list(vec![]),
-            SteelVal::BoolV(false),
-        ]);
-        let r = Rules::from_steel(&make_steel_list(vec![triple])).unwrap();
-        assert!(r.styles[&EntityKind::TextLink].is_empty());
+    fn non_span_mod_is_an_error() {
+        assert!(compile(vec![entry("pre", vec![TextMod::Wrap(false)], false, false)]).is_err());
+    }
+
+    // --- selectors ---
+
+    #[test]
+    fn group_expands_to_kinds() {
+        let out = fn_expand_kinds(SteelVal::SymbolV("quotes".into())).unwrap();
+        assert_eq!(steel_list_to_vec(&out).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn selector_list_mixes_kinds_and_groups() {
+        let sel = make_steel_list(vec![SteelVal::SymbolV("code".into()), SteelVal::SymbolV("quotes".into())]);
+        let out = fn_expand_kinds(sel).unwrap();
+        assert_eq!(steel_list_to_vec(&out).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn unknown_selector_suggests_closest() {
+        let err = fn_expand_kinds(SteelVal::SymbolV("blockqoute".into())).unwrap_err();
+        assert!(err.to_string().contains("Did you mean 'blockquote'?"));
+    }
+
+    #[test]
+    fn empty_selector_is_an_error() {
+        assert!(fn_expand_kinds(make_steel_list(vec![])).is_err());
+    }
+
+    #[test]
+    fn group_names_do_not_shadow_kinds() {
+        for (g, _) in GROUPS {
+            assert!(EntityKind::parse(g).is_none(), "group '{g}' collides with a kind");
+        }
     }
 }

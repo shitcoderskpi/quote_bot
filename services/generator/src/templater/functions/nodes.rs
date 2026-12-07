@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Composite node constructors: `(node ...)`, `(text ...)`, `(shape ...)`,
 //! `(image ...)`, `(style ...)`. These build the actual layout tree, so they
 //! consume the modifiers produced by the other DSL modules.
@@ -85,7 +88,7 @@ pub fn make_text(
     entities: &TextEntities,
 ) -> Result<RichText, SteelErr> {
     let template = build_template(mods)?;
-    let rules = Rules::new(&[]);
+    let rules = Rules::with_blocks(&[]);
     let mut items = split(text, &template, &rules, entities.as_slice());
     match (items.pop(), items.is_empty()) {
         (Some(Item::Plain(rich)), true) => Ok(rich),
@@ -351,7 +354,7 @@ mod tests {
         let result = fn_make_text(
             content,
             mods,
-            Some(TextEntities(entities.into_boxed_slice())),
+            Some(TextEntities(Arc::from(entities))),
         ).unwrap();
         assert!(!result.0.spans.is_empty());
     }
@@ -398,7 +401,7 @@ mod tests {
     fn make_image_valid() {
         let jpeg = solid_jpeg(1, 1, [255, 0, 0]);
 
-        let data = SteelImage::new(jpeg.into_boxed_slice()).into_steelval();
+        let data = SteelImage::new(Arc::from(jpeg)).into_steelval().unwrap();
         let args = make_steel_list(vec![]);
         let result = fn_make_image(data, args).unwrap();
         let node = result.0.take().unwrap();
@@ -410,7 +413,7 @@ mod tests {
         let jpeg = solid_jpeg(2, 2, [0, 0, 255]);
 
         let clip = SteelShapeKind::with_size(ShapeKind::Circle, 50.0, 50.0);
-        let data = SteelImage::new(jpeg.into_boxed_slice()).into_steelval();
+        let data = SteelImage::new(Arc::from(jpeg)).into_steelval().unwrap();
         let args = make_steel_list(vec![clip.into_steelval().unwrap()]);
         let result = fn_make_image(data, args).unwrap();
         let node = result.0.take().unwrap();
@@ -433,7 +436,7 @@ mod tests {
 
     #[test]
     fn make_image_error_invalid_bytes() {
-        let data = SteelImage::new(b"not-an-image".to_vec().into_boxed_slice()).into_steelval();
+        let data = SteelImage::new(Arc::from(b"not-an-image".to_vec())).into_steelval().unwrap();
         let args = make_steel_list(vec![]);
         assert!(fn_make_image(data, args).is_err());
     }

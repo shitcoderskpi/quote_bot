@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use super::helpers::steel_list_to_vec;
 use crate::primitives::paint::{Paint, Stop};
 use crate::templater::types::{SchemeNumber, SteelAngle, SteelColor, SteelPaint, SteelStop};

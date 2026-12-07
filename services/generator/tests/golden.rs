@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Golden snapshot test for the full render pipeline (CPU stages + GPU raster).
 //!
 //! Pins the exact pixels produced from a QuoteRequest so refactors of the

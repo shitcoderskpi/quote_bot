@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Style modifiers for layout nodes: direction, alignment, sizing, spacing,
 //! insets and visual transforms. Everything here produces a `StyleMod`, to be
 //! applied inside `(style ...)` or directly in `(node ...)`.

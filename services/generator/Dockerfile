@@ -1,3 +1,6 @@
+# Copyright 2026 The Quotehuna Authors
+# SPDX-License-Identifier: Apache-2.0
+
 # syntax=docker/dockerfile:1.7
 FROM debian:bookworm-slim AS fonts
 

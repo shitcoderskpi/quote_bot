@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use prost::bytes::{BufMut, BytesMut};
 
 #[derive(Debug, thiserror::Error)]

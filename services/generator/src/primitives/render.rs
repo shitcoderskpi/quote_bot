@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::primitives::Viewport;
 use crate::primitives::node::{Content, Node};
 use crate::primitives::paint::Paint;

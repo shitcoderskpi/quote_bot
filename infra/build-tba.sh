@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 The Quotehuna Authors
+# SPDX-License-Identifier: Apache-2.0
+
 # Usage: ./build-tba.sh [docker|podman]   (auto-detected if omitted)
 set -euo pipefail
 

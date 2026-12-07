@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::config::Config;
 use super::batching::{recv_batch, BatchControl, Stage};
 use super::metrics::{record_batch, record_stage};

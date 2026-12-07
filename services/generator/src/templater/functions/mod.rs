@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 mod colors;
 pub(crate) mod helpers;
 mod nodes;
@@ -41,41 +44,56 @@ pub fn register_all(engine: &mut Engine) {
 (define (rounded-rect . args) (%make-rounded-rect args))
 (define (padding . args) (%make-padding args))
 (define (image data . args) (%make-image data args))
-(define (%proc? v) (function? v))
 
-(define (%rule-wrapper v)
-  (cond [(%proc? v) v]
-        [(and (list? v) (not (null? v)) (%proc? (car (reverse v))))
-         (car (reverse v))]
-        [else #f]))
+(struct %rule     (sel mods replace? wrapper))
+(struct %rule-set (entries wrappers native))
 
-(define (%rule-mods v)
-  (cond [(%proc? v) #f]
-        [(list? v) (if (%rule-wrapper v) (reverse (cdr (reverse v))) v)]
-        [else (error! "text: #:rules values must be a procedure or a list of mods, got" v)]))
+(define (on sel #:style [style #f] #:replace [replace #f] #:block [block #f])
+  (let ([styled? (list? style)] [replaced? (list? replace)])
+    (cond [(and styled? replaced?) (error! "on: give #:style or #:replace, not both")]
+          [(and block (not (function? block))) (error! "on: #:block must be a procedure, got" block)]
+          [else (%rule sel (cond [replaced? replace] [styled? style] [else '()]) replaced? block)])))
 
-(define (%rules->triples rules)
-  (map (lambda (k)
-         (let ([v (hash-ref rules k)])
-           (list k (%rule-mods v) (if (%rule-wrapper v) #t #f))))
-       (hash-keys->list rules)))
+(define (%entries item)
+  (cond [(%rule-set? item) (%rule-set-entries item)]
+        [(%rule? item)
+         (map (lambda (k) (%rule k (%rule-mods item) (%rule-replace? item) (%rule-wrapper item)))
+              (%expand-kinds (%rule-sel item)))]
+        [else (error! "rules: expected (on ...) or another rules set, got" item)]))
 
-(define (%render-items items rules)
+(define (%wrapper-table entries)
+  (let loop ([es entries] [h (hash)])
+    (cond [(null? es) h]
+          [(%rule-wrapper (car es))
+           (loop (cdr es) (hash-insert h (%rule-sel (car es)) (%rule-wrapper (car es))))]
+          [else (loop (cdr es) h)])))
+
+(define (rules . items)
+  (let ([entries (apply append (cons '() (map %entries items)))])
+    (%rule-set entries
+               (%wrapper-table entries)
+               (%compile-rules
+                 (map (lambda (r) (list (%rule-sel r) (%rule-mods r) (%rule-replace? r)
+                                        (if (%rule-wrapper r) #t #f)))
+                      entries)))))
+
+(define %default-rules (rules))
+
+(define (%render-items items wrappers)
   (if (and (null? (cdr items)) (not (car (car items))))
       (cadr (car items))
       (%stack-column
         (map (lambda (it)
-               (let ([kind (car it)] [payload (cadr it)])
-                 (if kind
-                     ((%rule-wrapper (hash-ref rules kind))
-                      (%render-items payload rules))
-                     payload)))
+               (if (car it)
+                   ((hash-ref wrappers (car it)) (%render-items (cadr it) wrappers))
+                   (cadr it)))
              items))))
 
-(define (text content #:entities [entities #f] #:rules [rules (hash)] . mods)
-  (%render-items
-    (%make-text-pieces content mods entities (%rules->triples rules))
-    rules))
+(define (text content #:entities [entities #f] #:rules [rs %default-rules] . mods)
+  (cond [(not (%rule-set? rs)) (error! "text: #:rules must come from (rules ...), got" rs)]
+        [(or (not entities) (null? entities)) (%make-plain-text content mods)]
+        [else (%render-items (%make-text-pieces content mods entities (%rule-set-native rs))
+                             (%rule-set-wrappers rs))]))
     "#,
     ).expect("Failed to register Scheme wrapper functions");
 }

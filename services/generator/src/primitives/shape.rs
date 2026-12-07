@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use vello::kurbo::{BezPath, Circle, Ellipse, Rect, RoundedRect, RoundedRectRadii, Shape};
 
 #[derive(Clone, Debug, Default)]

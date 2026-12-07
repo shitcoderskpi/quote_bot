@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! The generator's SEDA pipeline: stage implementations, per-stage metrics,
 //! and the worker-count calibration/drift monitor.
 //!

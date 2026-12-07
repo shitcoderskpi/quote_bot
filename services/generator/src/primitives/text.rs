@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::primitives::paint::Paint;
 use parley::{
     Alignment, FontContext, FontWeight, Layout, LayoutContext,

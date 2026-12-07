@@ -1,3 +1,6 @@
+;; Copyright 2026 The Quotehuna Authors
+;; SPDX-License-Identifier: Apache-2.0
+
 (define theme-bg-color     (hex "#2A2F33"))
 (define theme-link-color   (hex "#4B8FCA"))
 (define theme-code-family  "SF Mono")
@@ -143,19 +146,10 @@
 (define link-mods (list (color theme-link-color) (underline)))
 
 (define text-rules
-  (hash
-    'text_link    link-mods
-    'url          link-mods
-    'mention      link-mods
-    'text_mention link-mods
-    'hashtag      link-mods
-    'cashtag      link-mods
-    'email        link-mods
-    'phone_number link-mods
-    'bot_command  (list (color theme-link-color))
-    'code         (list (family theme-code-family) (color theme-code-color))
-    'pre          (list (family theme-code-family) (color theme-code-color)
-                        pre-block)))
+  (rules
+    (on '(links bot_command) #:style (list (color theme-link-color)))
+    (on 'mono                #:style (list (family theme-code-family) (color theme-code-color)))
+    (on 'pre                 #:block pre-block)))
 
 (define (render-message m)
   (define start? (get-payload m 'group_start #t))

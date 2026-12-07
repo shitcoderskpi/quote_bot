@@ -1,7 +1,11 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 pub(crate) mod types;
 pub(crate) mod functions;
 pub mod image;
 
+use std::sync::Arc;
 use crate::primitives::node::Node;
 use crate::proto::quote::{Author, QuoteMessage, QuoteRequest};
 use crate::templater::image::SteelImage;
@@ -14,6 +18,12 @@ use steel::steel_vm::engine::Engine;
 pub use types::SchemeNode;
 use types::TextEntities;
 use crate::small_string::SmallString;
+
+struct Palette {
+    top: SteelVal,
+    bottom: SteelVal,
+    name: SteelVal,
+}
 
 pub struct Symbols {
     username: SteelVal,
@@ -37,6 +47,7 @@ pub struct Symbols {
     forwarded_avatar_color_top: SteelVal,
     forwarded_avatar_color_bottom: SteelVal,
     forwarded_name_color: SteelVal,
+    palette: [Palette; 7],
 }
 
 impl Symbols {
@@ -64,7 +75,21 @@ impl Symbols {
             forwarded_avatar_color_top: sym("forwarded_avatar_color_top"),
             forwarded_avatar_color_bottom: sym("forwarded_avatar_color_bottom"),
             forwarded_name_color: sym("forwarded_name_color"),
+            palette: std::array::from_fn(|i| {
+                let (top, bottom) = Templater::avatar_colors(i as i32);
+                Palette {
+                    top: SteelVal::StringV(top.into()),
+                    bottom: SteelVal::StringV(bottom.into()),
+                    name: SteelVal::StringV(Templater::peer_color(i as i32).into()),
+                }
+            }),
         }
+    }
+
+
+    #[inline]
+    fn palette(&self, color_index: i32) -> &Palette {
+        &self.palette[color_index.rem_euclid(7) as usize]
     }
 }
 
@@ -100,8 +125,7 @@ impl Templater {
             });
 
         let initials = Self::initials(&username);
-        let (top, bottom) = Self::avatar_colors(color_index);
-        let peer_color = Self::peer_color(color_index);
+        let pal = s.palette(color_index);
 
         let mut m = HashMap::new();
         m.insert(s.username.clone(), SteelVal::StringV(username.into()));
@@ -112,24 +136,26 @@ impl Templater {
             m.insert(s.user_role.clone(), SteelVal::StringV(v.into()));
         }
         m.insert(s.content.clone(), SteelVal::StringV(content.into()));
-        m.insert(
-            s.entities.clone(),
-            TextEntities(entities.into_boxed_slice()).into_steelval()?,
-        );
+        if !entities.is_empty() {
+            m.insert(
+                s.entities.clone(),
+                TextEntities(Arc::from(entities)).into_steelval()?,
+            );
+        }
 
         if !image.is_empty() {
-            m.insert(s.image.clone(), SteelImage::new(image.into()).into_steelval());
+            m.insert(s.image.clone(), SteelImage::new(image.into()).into_steelval()?);
         }
         m.insert(s.avatar_initials.clone(), SteelVal::StringV(initials.into()));
-        m.insert(s.avatar_color_top.clone(), SteelVal::StringV(top.into()));
-        m.insert(s.avatar_color_bottom.clone(), SteelVal::StringV(bottom.into()));
-        m.insert(s.name_color.clone(), SteelVal::StringV(peer_color.into()));
+        m.insert(s.avatar_color_top.clone(), pal.top.clone());
+        m.insert(s.avatar_color_bottom.clone(), pal.bottom.clone());
+        m.insert(s.name_color.clone(), pal.name.clone());
         m.insert(s.group_start.clone(), SteelVal::BoolV(group_start));
         m.insert(s.group_end.clone(), SteelVal::BoolV(group_end));
 
         if let Some(forward) = forward {
             let origin = forward.author.unwrap_or_default();
-            let (top, bottom) = Self::avatar_colors(origin.color_index);
+            let opal = s.palette(origin.color_index);
             let origin_initials = Self::initials(&origin.username);
             m.insert(
                 s.forwarded_username.clone(),
@@ -139,22 +165,16 @@ impl Templater {
             if !origin.image.is_empty() {
                 m.insert(
                     s.forwarded_image.clone(),
-                    SteelImage::new(origin.image.into()).into_steelval(),
+                    SteelImage::new(origin.image.into()).into_steelval()?,
                 );
             }
             m.insert(
                 s.forwarded_avatar_initials.clone(),
                 SteelVal::StringV(origin_initials.into()),
             );
-            m.insert(s.forwarded_avatar_color_top.clone(), SteelVal::StringV(top.into()));
-            m.insert(
-                s.forwarded_avatar_color_bottom.clone(),
-                SteelVal::StringV(bottom.into()),
-            );
-            m.insert(
-                s.forwarded_name_color.clone(),
-                SteelVal::StringV(Self::peer_color(origin.color_index).into()),
-            );
+            m.insert(s.forwarded_avatar_color_top.clone(), opal.top.clone());
+            m.insert(s.forwarded_avatar_color_bottom.clone(), opal.bottom.clone());
+            m.insert(s.forwarded_name_color.clone(), opal.name.clone());
         }
 
         Ok(SteelVal::HashMapV(Gc::new(m).into()))
@@ -316,6 +336,16 @@ mod tests {
         render(
             r#"(node (text (get-payload m 'content "") #:entities (get-payload m 'entities #f)))"#,
             msg_with_text(content, vec![entity(kind, offset, length)]),
+        )
+    }
+
+    fn render_rules(rules: &str, content: &str, entities: Vec<Entity>) -> Node {
+        render(
+            &format!(
+                r#"(define r {rules})
+(node (text (get-payload m 'content "") #:entities (get-payload m 'entities #f) #:rules r))"#
+            ),
+            msg_with_text(content, entities),
         )
     }
 
@@ -640,5 +670,71 @@ mod tests {
     fn render_with_entities_code() {
         let node = render_entity("hello", "code", 0, 5);
         assert!(text_of!(node).spans[0].font_family.is_some());
+    }
+
+    #[test]
+    fn rules_style_extends_defaults() {
+        let node = render_rules("(rules (on 'bold #:style (list (italic))))", "bold", vec![entity("bold", 0, 4)]);
+        let span = &text_of!(node).spans[0];
+        assert_eq!(span.weight, Some(parley::FontWeight::BOLD));
+        assert!(span.italic);
+    }
+
+    #[test]
+    fn rules_replace_discards_defaults_via_group() {
+        let node = render_rules("(rules (on 'links #:replace (list (italic))))", "http://x", vec![entity("url", 0, 8)]);
+        let span = &text_of!(node).spans[0];
+        assert!(span.italic);
+        assert!(!span.underline);
+    }
+
+    #[test]
+    fn rules_later_entry_wins() {
+        let node = render_rules(
+            "(rules (on 'links #:replace (list (italic))) (on 'url #:replace (list (strikethrough))))",
+            "http://x",
+            vec![entity("url", 0, 8)],
+        );
+        let span = &text_of!(node).spans[0];
+        assert!(span.strikethrough);
+        assert!(!span.italic);
+    }
+
+    #[test]
+    fn rules_block_wrapper_splits_text() {
+        let node = render_rules(
+            "(rules (on 'pre #:block (lambda (inner) (node (style (padding (px 4))) inner))))",
+            "a\nb\nc",
+            vec![entity("pre", 2, 1)],
+        );
+        let Content::Group(outer) = &node.content else {
+            panic!("Expected Group, got {:?}", node.content)
+        };
+        assert_eq!(outer.len(), 1);
+        let Content::Group(children) = &outer[0].content else {
+            panic!("Expected inner Group, got {:?}", outer[0].content)
+        };
+        assert_eq!(children.len(), 3);
+        assert_eq!(text_of!(children[0]).text, "a");
+        assert_eq!(text_of!(children[1]).text, "b");
+        assert_eq!(text_of!(children[2]).text, "c");
+    }
+
+    #[test]
+    fn rules_wrong_type_errors_even_without_entities() {
+        let r = Templater::new().compile_and_render_template(
+            r#"(node (text "x" #:rules (hash)))"#,
+            vec![],
+        );
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn rules_unknown_selector_errors_with_hint() {
+        let r = Templater::new().compile_and_render_template(
+            r#"(define r (rules (on 'blockqoute #:style (list (italic))))) (node)"#,
+            vec![],
+        );
+        assert!(r.unwrap_err().to_string().contains("blockquote"));
     }
 }

@@ -1,15 +1,17 @@
-use steel::gc::Gc;
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Arc;
 use steel::rerrs::ErrorKind;
 use steel::rvals::Custom;
 use steel::{SteelErr, SteelVal};
 
-#[derive(Debug, Clone)]
-pub struct SteelImage {
-    data: Box<[u8]>
-}
+#[derive(Clone)]
+pub struct SteelImage { data: Arc<[u8]> }
+impl Custom for SteelImage {}
 
 impl SteelImage {
-    pub fn new(data: Box<[u8]>) -> Self {
+    pub fn new(data: Arc<[u8]>) -> Self {
         Self { data }
     }
 
@@ -20,11 +22,6 @@ impl SteelImage {
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
-
-    pub fn into_steelval(self) -> SteelVal {
-        SteelVal::Custom(Gc::new_mut(Box::new(self)))
-    }
-
     pub fn from_steelval(steelval: SteelVal) -> Result<SteelImage, SteelErr> {
         let b = match steelval {
             SteelVal::Custom(b) => b,
@@ -47,5 +44,3 @@ impl SteelImage {
             })
     }
 }
-
-impl Custom for SteelImage {}

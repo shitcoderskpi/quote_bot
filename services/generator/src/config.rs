@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use std::env;
 use crate::pipeline::batching;
 use crate::small_string::SmallString;

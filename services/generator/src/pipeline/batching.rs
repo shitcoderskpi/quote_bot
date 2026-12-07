@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Per-stage event batching and the SEDA-style batching controller.
 //!
 //! A stage thread pulls up to its current batch factor from its incoming

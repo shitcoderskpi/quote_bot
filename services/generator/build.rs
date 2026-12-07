@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 fn main() {
     println!("cargo:rerun-if-changed=../../proto/quote.proto");
     let mut config = prost_build::Config::new();

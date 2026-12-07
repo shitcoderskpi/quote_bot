@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::primitives::node::{Node, Style};
 use crate::primitives::paint::Paint;
 use crate::primitives::shape::ShapeKind;
@@ -321,7 +324,7 @@ pub struct SchemeRichText(pub RichText);
 impl Custom for SchemeRichText {}
 
 #[derive(Clone, Debug, Default)]
-pub struct TextEntities(pub Box<[crate::proto::quote::Entity]>);
+pub struct TextEntities(pub std::sync::Arc<[crate::proto::quote::Entity]>);
 impl Custom for TextEntities {}
 
 impl IntoIterator for TextEntities {
@@ -329,7 +332,7 @@ impl IntoIterator for TextEntities {
     type IntoIter = std::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_vec().into_iter()
+        self.0.to_vec().into_iter()
     }
 }
 

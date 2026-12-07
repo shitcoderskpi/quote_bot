@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 //! Worker-count calibration and the drift monitor that invalidates it.
 //!
 //! Calibration measures the real scene -> GPU -> encode pipeline on a fixed

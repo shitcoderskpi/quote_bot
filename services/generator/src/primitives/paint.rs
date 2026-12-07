@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use smallvec::SmallVec;
 use vello::peniko::color::DynamicColor;
 use vello::peniko::{Brush, Color, ColorStop, ColorStops, Extend, Gradient};

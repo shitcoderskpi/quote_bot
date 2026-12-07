@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use crossbeam_channel::{bounded, unbounded};
 use prost::bytes::BytesMut;
 use quote_generator::pipeline::batching::{self, BatchControl};

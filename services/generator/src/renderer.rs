@@ -1,3 +1,6 @@
+// Copyright 2026 The Quotehuna Authors
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::pipeline::batching::{recv_batch, BatchControl, Stage};
 use crate::pipeline::error::RenderError;
 use crate::pipeline::metrics::{record_batch, record_stage};
