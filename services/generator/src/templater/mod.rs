@@ -7,7 +7,7 @@ pub mod image;
 
 use std::sync::Arc;
 use crate::primitives::node::Node;
-use crate::proto::quote::{Author, QuoteMessage, QuoteRequest};
+use crate::proto::quote::{Author, QuoteMessage, QuoteRequest, ReplyQuote};
 use crate::templater::image::SteelImage;
 use steel::HashMap;
 use steel::SteelErr;
@@ -47,6 +47,7 @@ pub struct Symbols {
     forwarded_avatar_color_top: SteelVal,
     forwarded_avatar_color_bottom: SteelVal,
     forwarded_name_color: SteelVal,
+    reply: SteelVal,
     palette: [Palette; 7],
 }
 
@@ -75,6 +76,7 @@ impl Symbols {
             forwarded_avatar_color_top: sym("forwarded_avatar_color_top"),
             forwarded_avatar_color_bottom: sym("forwarded_avatar_color_bottom"),
             forwarded_name_color: sym("forwarded_name_color"),
+            reply: sym("reply"),
             palette: std::array::from_fn(|i| {
                 let (top, bottom) = Templater::avatar_colors(i as i32);
                 Palette {
@@ -117,7 +119,7 @@ impl Templater {
         group_start: bool,
         group_end: bool,
     ) -> Result<SteelVal, SteelErr> {
-        let QuoteMessage { author, content, entities, forward, .. } = msg;
+        let QuoteMessage { author, content, entities, forward, reply, .. } = msg;
         let Author { color_index, username, user_status, user_role, image, .. } =
             author.unwrap_or_else(|| Author {
                 username: "Unknown".to_owned(),
@@ -177,11 +179,47 @@ impl Templater {
             m.insert(s.forwarded_name_color.clone(), opal.name.clone());
         }
 
+        if let Some(reply) = reply {
+            m.insert(s.reply.clone(), Self::reply_to_steel(s, reply)?);
+        }
+
         Ok(SteelVal::HashMapV(Gc::new(m).into()))
     }
+
+    fn reply_to_steel(s: &Symbols, reply: ReplyQuote) -> Result<SteelVal, SteelErr> {
+        let ReplyQuote { author, content, entities, is_quote } = reply;
+        let sym = |n: &str| SteelVal::SymbolV(n.into());
+        let mut m = HashMap::new();
+
+        m.insert(sym("is_quote"), SteelVal::BoolV(is_quote));
+        m.insert(sym("content"), SteelVal::StringV(content.into()));
+        if !entities.is_empty() {
+            m.insert(
+                sym("entities"),
+                TextEntities(Arc::from(entities)).into_steelval()?,
+            );
+        }
+
+        if let Some(author) = author {
+            let Author { color_index, username, image, .. } = author;
+            let pal = s.palette(color_index);
+            let initials = Self::initials(&username);
+            m.insert(sym("username"), SteelVal::StringV(username.into()));
+            m.insert(sym("color_index"), SteelVal::IntV(color_index as isize));
+            m.insert(sym("avatar_initials"), SteelVal::StringV(initials.into()));
+            m.insert(sym("avatar_color_top"), pal.top.clone());
+            m.insert(sym("avatar_color_bottom"), pal.bottom.clone());
+            m.insert(sym("name_color"), pal.name.clone());
+            if !image.is_empty() {
+                m.insert(sym("image"), SteelImage::new(image.into()).into_steelval()?);
+            }
+        }
+
+        Ok(SteelVal::HashMapV(Gc::new(m).into()))
+    }
+
     fn initials(username: &str) -> SmallString {
-        username
-            .split_whitespace()
+        username.split_whitespace()
             .take(2)
             .filter_map(|w| w.chars().next())
             .flat_map(char::to_uppercase)
@@ -273,14 +311,14 @@ mod tests {
     use super::*;
     use crate::primitives::node::Content;
     use crate::primitives::paint::Paint;
-    use crate::proto::quote::{Entity, ForwardOrigin};
+    use crate::proto::quote::{Entity, ForwardOrigin, ReplyQuote};
     use taffy::prelude::Dimension;
 
     const EPSILON: f32 = 0.0001;
     const FIRST: &str = "(define m (car (hash-ref payload 'messages)))\n";
 
     fn entity(kind: &str, offset: i32, length: i32) -> Entity {
-        Entity { r#type: kind.to_owned(), offset, length }
+        Entity { r#type: kind.to_owned(), offset, length, ..Default::default() }
     }
 
     fn msg_with_author(author: Author) -> QuoteMessage {
@@ -307,6 +345,30 @@ mod tests {
         QuoteMessage {
             forward: Some(ForwardOrigin { author: Some(author), hidden }),
             ..Default::default()
+        }
+    }
+
+    fn msg_with_reply(author: Author, content: &str, entities: Vec<Entity>) -> QuoteMessage {
+        QuoteMessage {
+            reply: Some(ReplyQuote {
+                author: Some(author),
+                content: content.to_owned(),
+                entities,
+                is_quote: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn collect_texts(node: &Node, out: &mut Vec<String>) {
+        match &node.content {
+            Content::Text(rich) => out.push(rich.text.clone()),
+            Content::Group(children) => {
+                for child in children {
+                    collect_texts(child, out);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -533,6 +595,41 @@ mod tests {
     }
 
     #[test]
+    fn render_reply_quote() {
+        let msg = msg_with_reply(
+            Author {
+                username: "Ada Lovelace".to_owned(),
+                color_index: 3,
+                ..Default::default()
+            },
+            "quoted text",
+            vec![entity("bold", 0, 6)],
+        );
+        let node = render(
+            r#"(define r (get-payload m 'reply #f))
+(node (text (string-append
+              (get-payload r 'username "")
+              "|"
+              (get-payload r 'avatar_initials "")
+              "|"
+              (get-payload r 'content "")
+              "|"
+              (if (get-payload r 'entities #f) "ents" "none"))))"#,
+            msg,
+        );
+        assert_eq!(text_of!(node).text, "Ada Lovelace|AL|quoted text|ents");
+    }
+
+    #[test]
+    fn render_without_reply_quote() {
+        let node = render(
+            r#"(node (text (if (get-payload m 'reply #f) "has" "none")))"#,
+            QuoteMessage::default(),
+        );
+        assert_eq!(text_of!(node).text, "none");
+    }
+
+    #[test]
     fn render_avatar_initials() {
         for (username, expected) in [
             ("John Doe", "JD"),
@@ -721,6 +818,44 @@ mod tests {
     }
 
     #[test]
+    fn rules_block_wrapper_receives_entity_metadata() {
+        let msg = QuoteMessage {
+            content: "fn main".to_owned(),
+            entities: vec![Entity {
+                r#type: "pre".to_owned(),
+                offset: 0,
+                length: 7,
+                language: Some("rust".to_owned()),
+            }],
+            ..Default::default()
+        };
+        let node = render(
+            r#"(define r (rules (on 'pre #:block (lambda (inner entity)
+                 (node (style (direction 'column))
+                   (text (get-payload entity 'language "none"))
+                   inner)))))
+(node (text (get-payload m 'content "") #:entities (get-payload m 'entities #f) #:rules r))"#,
+            msg,
+        );
+        let mut texts = Vec::new();
+        collect_texts(&node, &mut texts);
+        assert!(texts.iter().any(|t| t == "rust"), "texts: {texts:?}");
+        assert!(texts.iter().any(|t| t == "fn main"), "texts: {texts:?}");
+    }
+
+    #[test]
+    fn rules_block_wrapper_single_argument_still_works() {
+        let node = render_rules(
+            "(rules (on 'pre #:block (lambda (inner) (node (style (padding (px 4))) inner))))",
+            "code",
+            vec![entity("pre", 0, 4)],
+        );
+        let mut texts = Vec::new();
+        collect_texts(&node, &mut texts);
+        assert_eq!(texts, ["code"]);
+    }
+
+    #[test]
     fn rules_wrong_type_errors_even_without_entities() {
         let r = Templater::new().compile_and_render_template(
             r#"(node (text "x" #:rules (hash)))"#,
@@ -736,5 +871,17 @@ mod tests {
             vec![],
         );
         assert!(r.unwrap_err().to_string().contains("blockquote"));
+    }
+
+    #[test]
+    fn render_reply_is_quote_flag() {
+        let mut msg = msg_with_reply(Author::default(), "x", vec![]);
+        msg.reply.as_mut().unwrap().is_quote = true;
+        let node = render(
+            r#"(define r (get-payload m 'reply #f))
+(node (text (if (get-payload r 'is_quote #f) "quote" "plain")))"#,
+            msg,
+        );
+        assert_eq!(text_of!(node).text, "quote");
     }
 }

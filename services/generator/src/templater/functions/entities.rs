@@ -8,6 +8,8 @@ use crate::templater::types::{SchemeRichText, TextEntities, TextMod};
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
+use steel::gc::Gc;
+use steel::HashMap;
 use steel::SteelErr;
 use steel::rerrs::ErrorKind;
 use steel::rvals::{Custom, FromSteelVal, IntoSteelVal, SteelVal};
@@ -64,6 +66,7 @@ entity_kinds! {
     BotCommand => "bot_command",
     Blockquote => "blockquote",
     ExpandableBlockquote => "expandable_blockquote",
+    DateTime => "date_time",
     CustomEmoji => "custom_emoji",
 }
 
@@ -248,6 +251,7 @@ fn fn_expand_kinds(sel: SteelVal) -> Result<SteelVal, SteelErr> {
 struct Resolved {
     kind: EntityKind,
     range: Range<usize>,
+    entity: Entity,
 }
 
 fn resolve_entities(text: &str, ents: &[Entity]) -> Vec<Resolved> {
@@ -257,14 +261,14 @@ fn resolve_entities(text: &str, ents: &[Entity]) -> Vec<Resolved> {
             let start = (e.offset as usize).min(text.len());
             let end = (e.offset as usize + e.length as usize).min(text.len());
             (start < end && text.is_char_boundary(start) && text.is_char_boundary(end))
-                .then(|| Resolved { kind, range: start..end })
+                .then(|| Resolved { kind, range: start..end, entity: e.clone() })
         })
         .collect()
 }
 
 pub(crate) enum Item {
     Plain(RichText),
-    Block { kind: EntityKind, children: Vec<Item> },
+    Block { kind: EntityKind, entity: Entity, children: Vec<Item> },
 }
 
 struct Splitter<'a> {
@@ -326,6 +330,7 @@ impl Splitter<'_> {
 
             items.push(Item::Block {
                 kind: b.kind,
+                entity: b.entity.clone(),
                 children: self.build(b.range.clone(), &nested),
             });
             cursor = b.range.end;
@@ -379,19 +384,40 @@ pub(crate) fn build_template(mods: &SteelVal) -> Result<RichText, SteelErr> {
     Ok(rich)
 }
 
+fn entity_to_steel(kind: EntityKind, entity: &Entity) -> Result<SteelVal, SteelErr> {
+    let key = |name: &str| SteelVal::SymbolV(name.into());
+    let mut fields = HashMap::new();
+    fields.insert(key("type"), SteelVal::SymbolV(kind.name().into()));
+    fields.insert(key("offset"), SteelVal::IntV(entity.offset as isize));
+    fields.insert(key("length"), SteelVal::IntV(entity.length as isize));
+    if let Some(language) = &entity.language {
+        if !language.is_empty() {
+            fields.insert(key("language"), SteelVal::StringV(language.clone().into()));
+        }
+    }
+    Ok(SteelVal::HashMapV(Gc::new(fields).into()))
+}
+
 fn item_to_steel(item: Item) -> Result<SteelVal, SteelErr> {
-    let (tag, payload) = match item {
-        Item::Plain(rich) => (SteelVal::BoolV(false), SchemeRichText(rich).into_steelval()?),
-        Item::Block { kind, children } => (
-            SteelVal::SymbolV(kind.name().into()),
-            children
+    match item {
+        Item::Plain(rich) => {
+            vec![SteelVal::BoolV(false), SchemeRichText(rich).into_steelval()?]
+                .into_steelval()
+        }
+        Item::Block { kind, entity, children } => {
+            let children = children
                 .into_iter()
                 .map(item_to_steel)
                 .collect::<Result<Vec<_>, _>>()?
-                .into_steelval()?,
-        ),
-    };
-    vec![tag, payload].into_steelval()
+                .into_steelval()?;
+            vec![
+                SteelVal::SymbolV(kind.name().into()),
+                entity_to_steel(kind, &entity)?,
+                children,
+            ]
+            .into_steelval()
+        }
+    }
 }
 
 fn content_str(content: &SteelVal) -> Result<&str, SteelErr> {
@@ -434,7 +460,7 @@ mod tests {
     use crate::templater::functions::helpers::test_support::make_steel_list;
 
     fn ent(kind: &str, offset: u32, length: u32) -> Entity {
-        Entity { r#type: kind.to_string(), offset: offset as _, length: length as _ }
+        Entity { r#type: kind.to_string(), offset: offset as _, length: length as _, ..Default::default() }
     }
 
     fn show(items: &[Item]) -> String {
@@ -442,7 +468,7 @@ mod tests {
             .iter()
             .map(|i| match i {
                 Item::Plain(r) => format!("[{}]", r.text),
-                Item::Block { kind, children } => format!("{}({})", kind.name(), show(children)),
+                Item::Block { kind, children, .. } => format!("{}({})", kind.name(), show(children)),
             })
             .collect()
     }
@@ -608,5 +634,24 @@ mod tests {
         for (g, _) in GROUPS {
             assert!(EntityKind::parse(g).is_none(), "group '{g}' collides with a kind");
         }
+    }
+
+    #[test]
+    fn date_time_is_a_known_kind() {
+        assert_eq!(EntityKind::parse("date_time"), Some(EntityKind::DateTime));
+        assert!(EntityKind::ALL.contains(&EntityKind::DateTime));
+    }
+
+    #[test]
+    fn block_carries_entity_metadata() {
+        let entity = Entity {
+            r#type: "pre".into(),
+            offset: 0,
+            length: 2,
+            language: Some("rust".into()),
+        };
+        let out = run("ab", vec![entity], &[EntityKind::Pre]);
+        let Item::Block { entity, .. } = &out[0] else { panic!() };
+        assert_eq!(entity.language.as_deref(), Some("rust"));
     }
 }

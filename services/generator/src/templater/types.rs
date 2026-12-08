@@ -4,7 +4,7 @@
 use crate::primitives::node::{Node, Style};
 use crate::primitives::paint::Paint;
 use crate::primitives::shape::ShapeKind;
-use crate::primitives::text::{RichText, Span, SpoilerStyle};
+use crate::primitives::text::{LineClamp, RichText, Span, SpoilerStyle, TextOverflow};
 use std::cell::RefCell;
 use std::rc::Rc;
 use steel::rvals::{Custom, FromSteelVal, SteelVal};
@@ -243,6 +243,8 @@ pub enum TextMod {
     LetterSpacing(f32),
     /// Baseline shift in pixels; positive moves the text up.
     BaselineShift(f32),
+    LineClamp(LineClamp),
+    TextOverflow(TextOverflow),
 }
 
 impl Custom for TextMod {}
@@ -273,6 +275,8 @@ impl TextMod {
             TextMod::SpoilerFeather(f) => rich.spoiler_feather = *f,
             TextMod::LetterSpacing(s) => rich.default_letter_spacing = Some(*s),
             TextMod::BaselineShift(s) => rich.default_baseline_shift = Some(*s),
+            TextMod::LineClamp(s) => rich.line_clamp = Some(*s),
+            TextMod::TextOverflow(s) => rich.text_overflow = *s
         }
     }
 
@@ -298,7 +302,9 @@ impl TextMod {
             | TextMod::OverflowWrap(_)
             | TextMod::SpoilerFeather(_)
             | TextMod::LetterSpacing(_)
-            | TextMod::BaselineShift(_) => return false,
+            | TextMod::BaselineShift(_)
+            | TextMod::LineClamp(_)
+            | TextMod::TextOverflow(_) => return false,
         }
         true
     }

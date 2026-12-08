@@ -513,7 +513,7 @@ fn synthetic_payloads() -> Vec<Bytes> {
         }
     }
     fn entity(kind: &str, offset: i32, length: i32) -> proto::quote::Entity {
-        proto::quote::Entity { r#type: kind.to_owned(), offset, length }
+        proto::quote::Entity { r#type: kind.to_owned(), offset, length, ..Default::default() }
     }
     fn msg(
         username: &str,

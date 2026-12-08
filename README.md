@@ -8,22 +8,39 @@ the look of every quote is defined by small, hackable [templates](#templates).
 
 ## Features
 
-- Quote one message or a run of up to 50, with consecutive messages from one sender grouped
-  into a single stack
-- Light and dark themes, with adjustable output resolution
-- Rich text: bold, italic, underline, strikethrough, spoilers, links, inline code, code blocks
-- Avatars (photo or generated initials), user roles and statuses, and forwarded-from labels
-- Layouts written as [Scheme](https://www.scheme.org/) templates, so you can restyle or build a
-  new theme without touching the Rust code
-- GPU rendering ([vello](https://github.com/linebender/vello) on wgpu), fed by a NATS JetStream
-  pipeline that scales across workers
+- **Quote a message or a whole run of them.** Up to 50 messages per image, with consecutive messages from the same sender grouped into one stack.
+- **Reply info and reply quotes.** Replies, quotes and reply quotes are all supported, with reply info shown _when it's available_.
+- **Browser-grade rendering.** Text layout and drawing give you close to the flexibility and fidelity of a browser, thanks to [vello](https://github.com/linebender/vello).
+- **Light and dark themes**, with adjustable output resolution.
+- **Avatars, roles and statuses.** Avatars are a photo or generated initials. Also supported: user roles, statuses, and forwarded-from labels.
+- **Templates in [Scheme](https://www.scheme.org/).** Restyle an existing layout or build a new theme without touching the Rust code.
+
+### Rich text
+
+Telegram entity types supported:
+
+| Category          | Entity types                                                   |
+|-------------------|----------------------------------------------------------------|
+| Inline formatting | `bold`, `italic`, `underline`, `strikethrough`, `spoiler`      |
+| Code              | `code`, `pre`                                                  |
+| Links             | `text_link`, `url`, `email`, `phone_number`                    |
+| Mentions and tags | `mention`, `text_mention`, `hashtag`, `cashtag`, `bot_command` |
+| Quotes            | `blockquote`, `expandable_blockquote`                          |
+| Date and time     | `date_time`                                                    |
+
+Each entity is styled by a **rule set** you write in the template. Rules can restyle a kind, replace its styling 
+entirely, or wrap it in your own layout node:
+
+See [services/generator/DSL.md](services/generator/DSL.md) for the full reference.
 
 ## How it works
 
 The bot turns a `/q` command into a render job and publishes it to NATS. The generator service
-picks it up, evaluates a template against the quote data, lays it out, renders it on the GPU 
-(if CPU rasterizer is available and `ALLOW_CPU` is set to true, generator will render on CPU as well),
+picks it up, evaluates a template against the quote data, lays it out, renders it on the GPU,
 encodes it, and publishes the result, which the bot sends back as a sticker.
+
+If a CPU rasterizer is available and `ALLOW_CPU` is set to `true`, the generator can render on
+the CPU as well.
 
 ## Quick start
 
@@ -112,18 +129,19 @@ To change a theme, edit its file. To add one, drop a new `.scm` file in the dire
 name in the command (`/q mytheme`). Templates are compiled at startup, so restart the generator
 after changing them.
 
-The full language reference, covering the payload, layout, text and entity styling, is in
-[services/generator/DSL.md](services/generator/DSL.md).
+Entity styling (see [Rich text](#rich-text)) is done with rule sets defined at the top level of
+the template.
 
 ## Generator service
 
-The generator consumes render jobs from NATS JetStream, draws them on the
-GPU and publishes the results. It is built as a SEDA pipeline: each step is an independent stage with its own queue,
-worker pool and batch size, so a slow stage applies backpressure instead of stalling the whole service, and each
-stage can be scaled and tuned on its own.
-Each stage has its own worker pool and pulls work in batches. Batch sizes adapt to the load, and
-a job is acknowledged only after its result has been published. Requests that fail with a
-terminal render error are also copied to a dead-letter stream.
+The generator consumes render jobs from NATS JetStream, draws them on the GPU and publishes the
+results. It is built as a SEDA pipeline: each step is an independent stage with its own queue,
+worker pool and batch size, so a slow stage applies backpressure instead of stalling the whole
+service, and each stage can be scaled and tuned on its own.
+
+Stages pull work in batches, and batch sizes adapt to the load. A job is acknowledged only after
+its result has been published. Requests that fail with a terminal render error are also copied to
+a dead-letter stream.
 
 ### Configuration
 
@@ -192,4 +210,4 @@ Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attri
 
 Third-party dependency licenses:
 * [THIRD_PARTY_LICENSES.html](services/generator/THIRD_PARTY_LICENSES.html)
-* [services/bot/third_party/go-licenses/*](services/bot/third_party/go-licenses/)
+* [services/bot/third_party/go-licenses/*](services/bot/third_party/go-licenses)

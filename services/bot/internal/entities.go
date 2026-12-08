@@ -17,7 +17,8 @@ func supportedEntityType(t string) bool {
 	switch t {
 	case "bold", "italic", "underline", "strikethrough", "code", "pre",
 		"text_link", "url", "mention", "bot_command", "hashtag",
-		"cashtag", "email", "phone_number", "text_mention", "spoiler":
+		"cashtag", "email", "phone_number", "text_mention", "spoiler",
+		"blockquote", "expandable_blockquote", "date_time":
 		return true
 	}
 	return false
@@ -50,9 +51,10 @@ func convertEntities(text string, entities []gotgbot.MessageEntity) []*pb.Entity
 		end := min(start+int(ent.Length), len(u16ToByte)-1)
 
 		result = append(result, &pb.Entity{
-			Type:   ent.Type,
-			Offset: int32(u16ToByte[start]),
-			Length: int32(u16ToByte[end] - u16ToByte[start]),
+			Type:     ent.Type,
+			Offset:   int32(u16ToByte[start]),
+			Length:   int32(u16ToByte[end] - u16ToByte[start]),
+			Language: optionalString(ent.Language),
 		})
 	}
 

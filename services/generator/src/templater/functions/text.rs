@@ -1,9 +1,10 @@
 // Copyright 2026 The Quotehuna Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use steel::rvals::IntoSteelVal;
 use super::helpers::symbol_str;
 use crate::primitives::paint::Paint;
-use crate::primitives::text::SpoilerStyle;
+use crate::primitives::text::{ClampMarker, LineClamp, SpoilerStyle, TextOverflow};
 use crate::templater::types::TextMod::Weight;
 use crate::templater::types::{SchemeDimension, SchemeNumber, SteelColor, SteelPaint, TextMod};
 use steel::rerrs::ErrorKind;
@@ -36,6 +37,8 @@ pub(super) fn register(engine: &mut Engine) {
     engine.register_fn("letter-spacing", fn_letter_spacing);
     engine.register_fn("baseline-shift", fn_baseline_shift);
     engine.register_fn("line-height", fn_line_height);
+    engine.register_value("line-clamp", SteelVal::FuncV(fn_line_clamp));
+    engine.register_fn("text-overflow", fn_text_overflow);
     engine.register_fn("wrap", fn_wrap);
     engine.register_fn("overflow-wrap", fn_overflow_wrap);
     engine.register_fn("align", fn_text_align);
@@ -120,6 +123,72 @@ fn fn_baseline_shift(v: SchemeDimension) -> TextMod {
     TextMod::BaselineShift(v.to_f32())
 }
 
+fn fn_line_clamp(args: &[SteelVal]) -> Result<SteelVal, SteelErr> {
+    parse_line_clamp(args)?.into_steelval()
+}
+
+fn parse_line_clamp(args: &[SteelVal]) -> Result<TextMod, SteelErr> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(SteelErr::new(
+            ErrorKind::ArityMismatch,
+            format!("line-clamp: expected 1 or 2 arguments, got {}", args.len()),
+        ));
+    }
+
+    let n = match &args[0] {
+        SteelVal::IntV(i) if *i >= 1 => *i as usize,
+        SteelVal::IntV(i) => {
+            return Err(SteelErr::new(
+                ErrorKind::ContractViolation,
+                format!("line-clamp: max-lines must be >= 1, got {}", i),
+            ));
+        }
+        other => {
+            return Err(SteelErr::new(
+                ErrorKind::TypeMismatch,
+                format!("line-clamp: expected positive integer, got {:?}", other),
+            ));
+        }
+    };
+
+    let marker = if let Some(val) = args.get(1) {
+        let s = symbol_str(val, "line-clamp")?;
+        match s.as_ref() {
+            "ellipsis" => ClampMarker::Ellipsis,
+            "clip" => ClampMarker::Clip,
+            _ => {
+                return Err(SteelErr::new(
+                    ErrorKind::BadSyntax,
+                    format!(
+                        "line-clamp: unknown marker '{}', expected: ellipsis, clip",
+                        s
+                    ),
+                ));
+            }
+        }
+    } else {
+        ClampMarker::Ellipsis
+    };
+
+    Ok(TextMod::LineClamp(LineClamp { max_lines: n, marker }))
+}
+
+fn fn_text_overflow(val: SteelVal) -> Result<TextMod, SteelErr> {
+    let s = symbol_str(&val, "text-overflow")?;
+    match s.as_ref() {
+        "visible" => Ok(TextMod::TextOverflow(TextOverflow::Visible)),
+        "clip" => Ok(TextMod::TextOverflow(TextOverflow::Clip)),
+        "ellipsis" => Ok(TextMod::TextOverflow(TextOverflow::Ellipsis)),
+        _ => Err(SteelErr::new(
+            ErrorKind::BadSyntax,
+            format!(
+                "text-overflow: unknown value '{}', expected: visible, clip, ellipsis",
+                s
+            ),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +263,56 @@ mod tests {
     fn text_align_error() {
         let val = SteelVal::SymbolV("middle".into());
         assert!(fn_text_align(val).is_err());
+    }
+
+    #[test]
+    fn line_clamp_variants_and_errors() {
+        let default_marker = parse_line_clamp(&[SteelVal::IntV(3)]).unwrap();
+        assert!(matches!(
+        default_marker,
+        TextMod::LineClamp(LineClamp { max_lines: 3, marker: ClampMarker::Ellipsis })
+    ));
+
+        let explicit_ellipsis = parse_line_clamp(&[
+            SteelVal::IntV(2),
+            SteelVal::SymbolV("ellipsis".into()),
+        ]).unwrap();
+        assert!(matches!(
+        explicit_ellipsis,
+        TextMod::LineClamp(LineClamp { max_lines: 2, marker: ClampMarker::Ellipsis })
+    ));
+
+        let clip = parse_line_clamp(&[
+            SteelVal::IntV(1),
+            SteelVal::SymbolV("clip".into()),
+        ]).unwrap();
+        assert!(matches!(
+        clip,
+        TextMod::LineClamp(LineClamp { max_lines: 1, marker: ClampMarker::Clip })
+    ));
+
+        assert!(parse_line_clamp(&[]).is_err());
+        assert!(parse_line_clamp(&[SteelVal::IntV(0)]).is_err());
+        assert!(parse_line_clamp(&[SteelVal::IntV(-2)]).is_err());
+        assert!(parse_line_clamp(&[SteelVal::NumV(2.0)]).is_err());
+        assert!(parse_line_clamp(&[SteelVal::IntV(2), SteelVal::SymbolV("fade".into())]).is_err());
+        assert!(parse_line_clamp(&[
+            SteelVal::IntV(2),
+            SteelVal::SymbolV("clip".into()),
+            SteelVal::IntV(1),
+        ]).is_err());
+    }
+
+    #[test]
+    fn text_overflow_all_variants() {
+        for (sym, expected) in [
+            ("visible", TextOverflow::Visible),
+            ("clip", TextOverflow::Clip),
+            ("ellipsis", TextOverflow::Ellipsis),
+        ] {
+            let res = fn_text_overflow(SteelVal::SymbolV(sym.into())).unwrap();
+            assert!(matches!(res, TextMod::TextOverflow(v) if v == expected));
+        }
+        assert!(fn_text_overflow(SteelVal::SymbolV("fade".into())).is_err());
     }
 }

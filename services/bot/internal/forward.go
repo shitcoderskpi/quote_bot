@@ -45,24 +45,29 @@ func newForwardResolver(b *gotgbot.Bot) *forwardResolver {
 	}
 }
 
-// origin returns the origin of a message, or nil when the message was not
-// forwarded or its origin cannot be named.
+// origin returns the origin of a forwarded message, or nil when not forwarded.
 func (r *forwardResolver) origin(m gotgbot.Message) *pb.ForwardOrigin {
-	switch origin := m.ForwardOrigin.(type) {
+	return r.originFrom(m.ForwardOrigin)
+}
+
+// originFrom resolves any gotgbot.MessageOrigin (used for both ForwardOrigin
+// and ExternalReply.Origin).
+func (r *forwardResolver) originFrom(origin gotgbot.MessageOrigin) *pb.ForwardOrigin {
+	switch o := origin.(type) {
 	case gotgbot.MessageOriginUser:
-		name := displayName(origin.SenderUser)
+		name := displayName(o.SenderUser)
 		if name == "" {
 			return nil
 		}
 		return &pb.ForwardOrigin{
 			Author: &pb.Author{
 				Username:   name,
-				ColorIndex: int32(origin.SenderUser.Id % 7),
-				Image:      r.avatar(origin.SenderUser.Id),
+				ColorIndex: int32(o.SenderUser.Id % 7),
+				Image:      r.avatar(o.SenderUser.Id),
 			},
 		}
 	case gotgbot.MessageOriginHiddenUser:
-		name := strings.TrimSpace(origin.SenderUserName)
+		name := strings.TrimSpace(o.SenderUserName)
 		if name == "" {
 			return nil
 		}
@@ -71,9 +76,9 @@ func (r *forwardResolver) origin(m gotgbot.Message) *pb.ForwardOrigin {
 			Hidden: true,
 		}
 	case gotgbot.MessageOriginChat:
-		return r.chatOrigin(origin.SenderChat, origin.AuthorSignature)
+		return r.chatOrigin(o.SenderChat, o.AuthorSignature)
 	case gotgbot.MessageOriginChannel:
-		return r.chatOrigin(origin.Chat, origin.AuthorSignature)
+		return r.chatOrigin(o.Chat, o.AuthorSignature)
 	}
 	return nil
 }

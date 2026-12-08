@@ -5,9 +5,9 @@ use crate::primitives::Viewport;
 use crate::primitives::node::{Content, Node};
 use crate::primitives::paint::Paint;
 use crate::primitives::spoiler::{SpoilerSegment, spoiler_segments};
-use crate::primitives::text::{RichText, Span, SpoilerStyle};
+use crate::primitives::text::{ClampPlan, RichText, Span, SpoilerStyle};
 use parley::layout::{Glyph as ParleyGlyph, PositionedLayoutItem};
-use parley::{FontContext, GlyphRun, Layout, LayoutContext, Run};
+use parley::{FontContext, GlyphRun, Layout, LayoutContext, Line, Run};
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use smallvec::SmallVec;
@@ -103,20 +103,27 @@ impl Renderer {
                     AvailableSpace::MaxContent => None,
                 },
             };
+            let limit = match (known_dims.width, avail_space.width) {
+                (Some(w), _) => Some(w),
+                (None, AvailableSpace::Definite(w)) => Some(w),
+                _ => None,
+            };
 
-            // Identical shaping constraint -> identical layout. Taffy repeats
-            // the same constraint, so reuse instead of re-shaping.
-            let entry = layouts.get(&id).and_then(|v| {
-                v.iter().find(|(m, _)| *m == max_width)
-            });
-            if let Some((_, layout)) = entry {
-                Size { width: layout.width().ceil(), height: layout.height().ceil() }
-            } else {
-                let layout = rich.layout(font_cx, layout_cx, max_width.map(|w| w as f64));
-                let size = Size { width: layout.width().ceil(), height: layout.height().ceil() };
-                layouts.entry(id).or_default().push((max_width, layout));
-                size
-            }
+            let pos = match layouts.get(&id).and_then(|v| v.iter().position(|(m, _)| *m == max_width)) {
+                Some(p) => p,
+                None => {
+                    let layout = rich.layout(font_cx, layout_cx, max_width.map(|w| w as f64));
+                    let v = layouts.entry(id).or_default();
+                    v.push((max_width, layout));
+                    v.len() - 1
+                }
+            };
+            let layout = &layouts[&id][pos].1;
+            let (w, h) = match rich.clamp_plan(font_cx, layout_cx, layout, limit) {
+                Some(plan) => (plan.metrics.width, plan.metrics.height),
+                None => (layout.width(), layout.height()),
+            };
+            Size { width: w.ceil(), height: h.ceil() }
         } else if let Some(Content::Image { image, .. }) = content {
             let iw = image.image.width as f32;
             let ih = image.image.height as f32;
@@ -248,11 +255,14 @@ impl Renderer {
                             ok.then_some(layout)
                         })
                     });
+                    let limit = Some(w as f32);
                     if let Some(layout) = cached {
-                        draw_text_layout(scene, transform, layout, rich, seed);
+                        let plan = rich.clamp_plan(&mut self.font_cx, &mut self.layout_cx, layout, limit);
+                        draw_text_layout(scene, transform, layout, rich, seed, plan.as_ref());
                     } else {
                         let text_layout = rich.layout(&mut self.font_cx, &mut self.layout_cx, Some(w));
-                        draw_text_layout(scene, transform, &text_layout, rich, seed);
+                        let plan = rich.clamp_plan(&mut self.font_cx, &mut self.layout_cx, &text_layout, limit);
+                        draw_text_layout(scene, transform, &text_layout, rich, seed, plan.as_ref());
                     }
                 }
                 Content::Image { image, clip } => {
@@ -294,34 +304,79 @@ fn cover_fit_transform(image: &ImageBrush, box_w: f64, box_h: f64) -> Affine {
     Affine::translate((dx, dy)) * Affine::scale(scale)
 }
 
-fn draw_text_layout(scene: &mut Scene,
-                    transform: Affine,
-                    layout: &Layout<Paint>,
-                    rich: &RichText,
-                    seed: u64
+const CLIP_FAR: f64 = 1.0e6;
+
+fn draw_text_layout(
+    scene: &mut Scene,
+    transform: Affine,
+    layout: &Layout<Paint>,
+    rich: &RichText,
+    seed: u64,
+    plan: Option<&ClampPlan>,
 ) {
+    let visible = plan.map_or(usize::MAX, |p| p.metrics.visible_lines);
     let mut pending = SmallVec::<[GlyphRun<Paint>; 8]>::new();
-    for line in layout.lines() {
-        pending.clear();
-        let mut pending_run_idx = None;
-        for item in line.items() {
-            match item {
-                PositionedLayoutItem::GlyphRun(gr) => {
-                    let idx = gr.run().index();
-                    if pending_run_idx != Some(idx) {
-                        flush(scene, transform, &mut pending, rich, seed);
-                        pending_run_idx = Some(idx);
-                    }
-                    pending.push(gr);
-                }
-                PositionedLayoutItem::InlineBox(_) => {
-                    flush(scene, transform, &mut pending, rich, seed);
-                    pending_run_idx = None;
-                }
+
+    for (idx, line) in layout.lines().enumerate().take(visible) {
+        let trim = plan.and_then(|p| p.trim_for(idx));
+        let m = line.metrics();
+
+        let clipped = trim.filter(|t| t.removed);
+        if let Some(t) = clipped {
+            let pad = m.line_height as f64;
+            let (y0, y1) = (m.block_min_coord as f64 - pad, m.block_max_coord as f64 + pad);
+            let rect = if t.cut.rtl {
+                KRect::new(t.cut.x as f64, y0, CLIP_FAR, y1)
+            } else {
+                KRect::new(-CLIP_FAR, y0, t.cut.x as f64, y1)
+            };
+            scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &rect);
+        }
+
+        draw_line_items(scene, transform, &line, rich, seed, &mut pending);
+
+        if clipped.is_some() {
+            scene.pop_layer();
+        }
+
+        if let (Some(t), Some(p)) = (trim, plan) {
+            if let (true, Some(ell)) = (t.draw_ellipsis, p.ellipsis.as_ref()) {
+                let dx = if t.cut.rtl { t.cut.x - t.cut.advance } else { t.cut.x };
+                let dy = m.baseline - ell.baseline;
+                let et = transform * Affine::translate((dx as f64, dy as f64));
+                draw_text_layout(scene, et, &ell.layout, &ell.rich, seed, None);
             }
         }
-        flush(scene, transform, &mut pending, rich, seed);
     }
+}
+
+fn draw_line_items<'a>(
+    scene: &mut Scene,
+    transform: Affine,
+    line: &Line<'a, Paint>,
+    rich: &RichText,
+    seed: u64,
+    pending: &mut SmallVec<[GlyphRun<'a, Paint>; 8]>,
+) {
+    pending.clear();
+    let mut pending_run_idx = None;
+    for item in line.items() {
+        match item {
+            PositionedLayoutItem::GlyphRun(gr) => {
+                let idx = gr.run().index();
+                if pending_run_idx != Some(idx) {
+                    flush(scene, transform, pending, rich, seed);
+                    pending_run_idx = Some(idx);
+                }
+                pending.push(gr);
+            }
+            PositionedLayoutItem::InlineBox(_) => {
+                flush(scene, transform, pending, rich, seed);
+                pending_run_idx = None;
+            }
+        }
+    }
+    flush(scene, transform, pending, rich, seed);
 }
 
 fn real_edges(seg: &SpoilerSegment, tr: &Range<usize>) -> (bool, bool) {

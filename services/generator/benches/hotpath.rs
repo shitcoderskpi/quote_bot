@@ -33,6 +33,7 @@ fn msg(username: &str, color_index: i32, sender_index: u32, content: &str, entit
         content: content.to_owned(),
         entities,
         forward: None,
+        reply: None,
     }
 }
 
@@ -69,7 +70,7 @@ fn request_all_entities() -> QuoteRequest {
             0,
             "b i u s code pre spoiler link mention",
             ents.iter()
-                .map(|(t, o, l)| Entity { r#type: t.to_string(), offset: *o, length: *l })
+                .map(|(t, o, l)| Entity { r#type: t.to_string(), offset: *o, length: *l, language: None })
                 .collect(),
         )],
     }

@@ -220,6 +220,7 @@ func quoteHandler(queue Queue) func(b *gotgbot.Bot, ctx *ext.Context) error {
 				Content:  text,
 				Entities: convertEntities(text, ents),
 				Forward:  forwards.origin(m),
+				Reply:    resolveReplyQuote(forwards, &m),
 			})
 		}
 		if len(qmsgs) == 0 {

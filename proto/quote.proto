@@ -10,6 +10,7 @@ message Entity {
     string type = 1;
     int32 offset = 2;
     int32 length = 3;
+    optional string language = 4;
 }
 
 message Author {
@@ -27,11 +28,19 @@ message ForwardOrigin {
     bool hidden = 2;
 }
 
+message ReplyQuote {
+    Author author = 1;
+    string content = 2;
+    repeated Entity entities = 3;
+    bool is_quote = 4;
+}
+
 message QuoteMessage {
     Author author = 2;
     string content = 3;
     repeated Entity entities = 4;
     optional ForwardOrigin forward = 6;
+    optional ReplyQuote reply = 7;
 }
 
 message QuoteRequest {

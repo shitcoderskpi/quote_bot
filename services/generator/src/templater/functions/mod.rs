@@ -79,13 +79,23 @@ pub fn register_all(engine: &mut Engine) {
 
 (define %default-rules (rules))
 
+;; Block wrappers keep their old `(lambda (inner) ...)` shape or take the
+;; entity metadata as a second argument: `(lambda (inner entity) ...)`.
+(define (%call-block wrapper inner entity)
+  (if (>= (arity? wrapper) 2)
+      (wrapper inner entity)
+      (wrapper inner)))
+
 (define (%render-items items wrappers)
   (if (and (null? (cdr items)) (not (car (car items))))
       (cadr (car items))
       (%stack-column
         (map (lambda (it)
                (if (car it)
-                   ((hash-ref wrappers (car it)) (%render-items (cadr it) wrappers))
+                   (let ([wrapper (hash-ref wrappers (car it))])
+                     (%call-block wrapper
+                                  (%render-items (caddr it) wrappers)
+                                  (cadr it)))
                    (cadr it)))
              items))))
 

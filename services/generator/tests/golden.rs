@@ -78,7 +78,7 @@ fn forwarded_msg(
 }
 
 fn ent(kind: &str, offset: i32, length: i32) -> Entity {
-    Entity { r#type: kind.to_owned(), offset, length }
+    Entity { r#type: kind.to_owned(), offset, length, ..Default::default() }
 }
 
 /// Covers: plain text, wrapping, bold/italic/underline/strikethrough/code/pre,

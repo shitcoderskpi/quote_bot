@@ -81,15 +81,40 @@ can therefore detect and render a forward origin with a default value:
   (text "Forwarded from" (size (pt 13))))
 ```
 
+### Reply-quote keys
+
+When a message quotes another message, the `reply` key holds a hash describing the
+quoted message. It is absent otherwise.
+
+| Key                   | Type   | Description                                                   |
+|-----------------------|--------|---------------------------------------------------------------|
+| `username`            | string | Author of the quoted message                                  |
+| `color_index`         | number | Peer color index of the quoted author                         |
+| `name_color`          | string | Username color for the quoted author (hex)                    |
+| `avatar_initials`     | string | Initials derived from `username`                              |
+| `avatar_color_top`    | string | Avatar gradient top color (hex)                               |
+| `avatar_color_bottom` | string | Avatar gradient bottom color (hex)                            |
+| `image`               | string | Quoted author's avatar photo, JPEG; absent when there is none |
+| `content`             | string | Quoted text                                                   |
+| `entities`            | list   | Rich-text entities for the quoted text; may be absent         |
+
+```scheme
+(define reply (get-payload m 'reply #f))
+(if reply
+  (text (get-payload reply 'content "") (size (pt 15)))
+  #f)
+```
+
 ### Entities
 
 Each item of `entities` describes one formatted range of `content`:
 
-| Field    | Description                                                           |
-|----------|-----------------------------------------------------------------------|
-| `type`   | Entity kind, such as `"bold"` or `"pre"` (see [kinds](#entity-kinds)) |
-| `offset` | Start of the range, in **bytes** from the start of `content`          |
-| `length` | Length of the range, in **bytes**                                     |
+| Field      | Description                                                           |
+|------------|-----------------------------------------------------------------------|
+| `type`     | Entity kind, such as `"bold"` or `"pre"` (see [kinds](#entity-kinds)) |
+| `offset`   | Start of the range, in **bytes** from the start of `content`          |
+| `length`   | Length of the range, in **bytes**                                     |
+| `language` | For `pre` only, the programming language; may be absent               |
 
 > [!IMPORTANT]
 > The generator expects **byte offsets into the UTF-8 `content`**, not character counts and not
@@ -203,23 +228,26 @@ Creates a text node. First arg is the string content; remaining args are text mo
 
 #### Text modifiers
 
-| Call                    | Description                                                                |
-|-------------------------|----------------------------------------------------------------------------|
-| `(size DIM)`            | Font size                                                                  |
-| `(color C)`             | Text color, or any paint                                                   |
-| `(family STR)`          | Font family name. `"sans-serif"`, `"Inter"`, etc.                          |
-| `(weight N)`            | Font weight                                                                |
-| `(italic)`              | Sets italic font style                                                     |
-| `(underline)`           | Adds an underline                                                          |
-| `(strikethrough)`       | Adds a strikethrough                                                       |
-| `(line-height N)`       | Sets relative line height                                                  |
-| `(wrap BOOL)`           | Sets whether text should wrap (`#t` or `#f`)                               |
-| `(overflow-wrap SYM)`   | `'normal`, `'anywhere`, `'break-word`                                      |
-| `(align SYM)`           | `'start`, `'center`, `'end`, `'justify`                                    |
-| `(spoiler SYM)`         | Spoiler style: `'none`, `'tg-masked`, `'tg-overlay`, `'redacted`, `'faded` |
-| `(spoiler-feather DIM)` | Width of the fade at the edges of a spoiler. `0` keeps hard edges.         |
-| `(letter-spacing DIM)`  | Extra space between letters, in pixels                                     |
-| `(baseline-shift DIM)`  | Moves the text up (positive) or down (negative), in pixels                 |
+| Call                    | Description                                                                                                           |
+|-------------------------|-----------------------------------------------------------------------------------------------------------------------|
+| `(size DIM)`            | Font size                                                                                                             |
+| `(color C)`             | Text color, or any paint                                                                                              |
+| `(family STR)`          | Font family name. `"sans-serif"`, `"Inter"`, etc.                                                                     |
+| `(weight N)`            | Font weight                                                                                                           |
+| `(italic)`              | Sets italic font style                                                                                                |
+| `(underline)`           | Adds an underline                                                                                                     |
+| `(strikethrough)`       | Adds a strikethrough                                                                                                  |
+| `(line-height N)`       | Sets relative line height                                                                                             |
+| `(wrap BOOL)`           | Sets whether text should wrap (`#t` or `#f`)                                                                          |
+| `(overflow-wrap SYM)`   | `'normal`, `'anywhere`, `'break-word`                                                                                 |
+| `(align SYM)`           | `'start`, `'center`, `'end`, `'justify`                                                                               |
+| `(spoiler SYM)`         | Spoiler style: `'none`, `'tg-masked`, `'tg-overlay`, `'redacted`, `'faded`                                            |
+| `(spoiler-feather DIM)` | Width of the fade at the edges of a spoiler. `0` keeps hard edges.                                                    |
+| `(letter-spacing DIM)`  | Extra space between letters, in pixels                                                                                |
+| `(baseline-shift DIM)`  | Moves the text up (positive) or down (negative), in pixels                                                            |
+| `(line-clamp N)`        | Show at most `N` laid-out lines (wrapped lines count, not just `\n`), then end with `…`. `N` must be an integer >= 1. |
+| `(line-clamp N MARKER)` | Same, with `MARKER` `'ellipsis` (default) or `'clip` (hard cut, no `…`).                                              |
+| `(text-overflow SYM)`   | `'visible` (default), `'clip` or `'ellipsis`. Cuts a line that is wider than the node, typically with `(wrap #f)`.    |
 
 Weight aliases: `(thin)` 100, `(extra-light)` 200, `(light)` 300, `(regular)` 400,
 `(medium)` 500, `(semi-bold)` 600, `(bold)` 700, `(extra-bold)` 800, `(black)` 900.
@@ -289,11 +317,11 @@ top level of the template, not inside per-message code.
 
 #### `(on SELECTOR option ...)`
 
-| Option           | Meaning                                                                            |
-|------------------|------------------------------------------------------------------------------------|
-| `#:style MODS`   | Append `MODS` to what the kind has so far (the defaults come first)                |
-| `#:replace MODS` | Discard everything the kind has so far and use `MODS`. `'()` means no styling.     |
-| `#:block PROC`   | Wrapper `(lambda (inner) ...)`; makes the kind a block (see [Wrappers](#wrappers)) |
+| Option           | Meaning                                                                                     |
+|------------------|---------------------------------------------------------------------------------------------|
+| `#:style MODS`   | Append `MODS` to what the kind has so far (the defaults come first)                         |
+| `#:replace MODS` | Discard everything the kind has so far and use `MODS`. `'()` means no styling.              |
+| `#:block PROC`   | Wrapper `(lambda (inner [entity]) ...)`; makes the kind a block (see [Wrappers](#wrappers)) |
 
 `#:style` and `#:replace` are mutually exclusive. `#:block` combines with either.
 
@@ -310,6 +338,7 @@ A selector is a kind symbol (`'pre`), a group name (`'links`), or a list mixing 
 | `text_link`, `url`, `email`, `phone_number`                    | Links                   |
 | `mention`, `text_mention`, `hashtag`, `cashtag`, `bot_command` | Mentions and tags       |
 | `blockquote`, `expandable_blockquote`                          | Quotes                  |
+| `date_time`                                                    | Formatted date and time |
 | `custom_emoji`                                                 | Custom emoji            |
 
 #### Groups
@@ -343,13 +372,13 @@ Pick the rule set by theme: `(if (equal? (get-payload payload 'theme "dark") "da
 
 Before any rule applies:
 
-| Kinds                                       | Default                      |
-|---------------------------------------------|------------------------------|
-| `bold` `italic` `underline` `strikethrough` | The matching style           |
-| `spoiler`                                   | Marks the range as a spoiler |
-| `code`, `pre`                               | Monospace font family        |
-| every link-like kind (`links` group)        | Underline                    |
-| `bot_command`, quotes, `custom_emoji`       | None                         |
+| Kinds                                              | Default                      |
+|----------------------------------------------------|------------------------------|
+| `bold` `italic` `underline` `strikethrough`        | The matching style           |
+| `spoiler`                                          | Marks the range as a spoiler |
+| `code`, `pre`                                      | Monospace font family        |
+| every link-like kind (`links` group)               | Underline                    |
+| `bot_command`, quotes, `date_time`, `custom_emoji` | None                         |
 
 Links and code have no default color. They inherit the text color, so set one with a rule.
 
@@ -367,7 +396,23 @@ still comes from the `(spoiler SYM)` modifier on the text itself.
 #### Wrappers
 
 A wrapper receives `inner`, the already-styled text (or node) for that entity's range, and
-returns the node that replaces it.
+returns the node that replaces it. It can take the entity metadata as an optional second
+argument:
+
+```scheme
+(on 'pre #:block (lambda (inner entity)
+  (node (style (flex-column))
+    (text (get-payload entity 'language "code"))
+    inner)))
+
+;; The one-argument form keeps working and ignores entity metadata.
+(on 'quotes #:block (lambda (inner)
+  (node (style (flex-column)) inner)))
+```
+
+The metadata hash has `type` (the kind symbol), `offset` and `length` (bytes), and
+kind-specific fields such as `language` for `pre`. A field is absent when Telegram did not
+send it, so read it with `get-payload` and a default.
 
 - A wrapper is a block: it ends the current line and stands on its own. The text before and
   after it is laid out in a column with it.
@@ -376,7 +421,6 @@ returns the node that replaces it.
 - One newline directly next to a wrapped entity is not rendered. It is treated as the
   separator between the block and the surrounding text.
 - Inline entities (`bold`, links and so on) keep working inside every wrapper.
-- A wrapper does not receive the entity's own data (such as a `pre` language) yet, only `inner`.
 
 ### `(shape KIND [MODS...])`
 

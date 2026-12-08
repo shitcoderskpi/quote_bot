@@ -342,14 +342,14 @@ mod tests {
         let content = SteelVal::StringV("Hello bold world".into());
         let mods = make_steel_list(vec![]);
         let entities = vec![
-            Entity { r#type: "bold".to_string(), offset: 6, length: 4 },
-            Entity { r#type: "italic".to_string(), offset: 0, length: 5 },
-            Entity { r#type: "underline".to_string(), offset: 0, length: 5 },
-            Entity { r#type: "strikethrough".to_string(), offset: 0, length: 5 },
-            Entity { r#type: "code".to_string(), offset: 0, length: 5 },
-            Entity { r#type: "text_link".to_string(), offset: 0, length: 5 },
-            Entity { r#type: "bot_command".to_string(), offset: 0, length: 5 },
-            Entity { r#type: "unknown_type".to_string(), offset: 0, length: 5 },
+            Entity { r#type: "bold".to_string(), offset: 6, length: 4, ..Default::default() },
+            Entity { r#type: "italic".to_string(), offset: 0, length: 5, ..Default::default() },
+            Entity { r#type: "underline".to_string(), offset: 0, length: 5, ..Default::default() },
+            Entity { r#type: "strikethrough".to_string(), offset: 0, length: 5, ..Default::default() },
+            Entity { r#type: "code".to_string(), offset: 0, length: 5, ..Default::default() },
+            Entity { r#type: "text_link".to_string(), offset: 0, length: 5, ..Default::default() },
+            Entity { r#type: "bot_command".to_string(), offset: 0, length: 5, ..Default::default() },
+            Entity { r#type: "unknown_type".to_string(), offset: 0, length: 5, ..Default::default() },
         ];
         let result = fn_make_text(
             content,

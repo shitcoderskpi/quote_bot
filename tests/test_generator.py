@@ -64,6 +64,21 @@ class FakeForwardOrigin:
 
 
 @dataclass
+class FakeReply:
+    content: str
+    username: Optional[str] = None
+    color_index: int = 0
+    entities: list = field(default_factory=list)
+    is_quote: bool = False
+
+    def __post_init__(self):
+        nbytes = len(self.content.encode("utf-8"))
+        for ent in self.entities:
+            if ent["offset"] < 0 or ent["offset"] + ent["length"] > nbytes:
+                raise ValueError(f"reply entity out of range: {ent} in {self.content!r}")
+
+
+@dataclass
 class FakeMessage:
     username: str
     content: str
@@ -74,6 +89,7 @@ class FakeMessage:
     entities: list = field(default_factory=list)
     image_bytes: Optional[bytes] = None
     forward: Optional[FakeForwardOrigin] = None
+    reply: Optional[FakeReply] = None
 
     def __post_init__(self):
         # Entity offsets/lengths are byte offsets into the content: the bot
@@ -100,12 +116,29 @@ class FakeMessage:
             pb_ent.type = ent["type"]
             pb_ent.offset = ent["offset"]
             pb_ent.length = ent["length"]
+            if ent.get("language"):
+                pb_ent.language = ent["language"]
         if self.forward is not None:
             msg.forward.author.username = self.forward.username
             msg.forward.author.color_index = self.forward.color_index
             msg.forward.hidden = self.forward.hidden
             if self.forward.image_bytes is not None:
                 msg.forward.author.image = self.forward.image_bytes
+        if self.reply is not None:
+            reply = msg.reply
+            if self.reply.username is not None:
+                reply.author.username = self.reply.username
+                reply.author.color_index = self.reply.color_index
+                reply.content = self.reply.content
+                if self.reply.is_quote:
+                    reply.is_quote = True
+            for ent in self.reply.entities:
+                pb_ent = reply.entities.add()
+                pb_ent.type = ent["type"]
+                pb_ent.offset = ent["offset"]
+                pb_ent.length = ent["length"]
+                if ent.get("language"):
+                    pb_ent.language = ent["language"]
         return msg
 
 
@@ -134,6 +167,35 @@ class FakeQuote:
 def solo(theme: str = "light", dpi: Optional[int] = None, **kw) -> FakeQuote:
     return FakeQuote([FakeMessage(**kw)], theme=theme, dpi=dpi)
 
+def ent(content: str, sub: str, type_: str, **extra) -> dict:
+    """Entity covering the first occurrence of `sub`, in UTF-8 byte offsets."""
+    i = content.index(sub)
+    return {
+        "type": type_,
+        "offset": len(content[:i].encode("utf-8")),
+        "length": len(sub.encode("utf-8")),
+        **extra,
+    }
+
+
+def reply_case(reply: FakeReply, theme: str = "light", **kw) -> FakeQuote:
+    return solo(
+        color_index=4,
+        username="Reply User",
+        content="this is one hell of the message",
+        theme=theme,
+        reply=reply,
+        **kw,
+    )
+
+
+REPLY_LONG = (
+    "This is bold text for important things; this reply is far too long to "
+    "fit on one line of the bubble, so a plain reply must be cut with an "
+    "ellipsis while a quote reply keeps every word of it."
+)
+REPLY_URL = "see https://example.com/a/very/long/path/that/keeps/going/and/going for details"
+REPLY_SPOILER = "short start then " + "secret " * 20 + "end"
 
 # Spoiler texts. Entity offsets and lengths are byte offsets into the content
 # (the bot service converts Telegram's UTF-16 offsets), so for these ASCII
@@ -499,6 +561,97 @@ def build_tests() -> dict[str, FakeQuote]:
                     "length": len(PRE_BLOCK_UNICODE.encode("utf-8")),
                 },
             ],
+        ),
+        "pre_block_language": solo(
+            color_index=2,
+            username="Language Pre Block",
+            content=PRE_BLOCK_CODE,
+            entities=[
+                {
+                    "type": "pre",
+                    "offset": 0,
+                    "length": len(PRE_BLOCK_CODE),
+                    "language": "rust",
+                },
+            ],
+        ),
+        "reply_quote": solo(
+            color_index=4,
+            username="Reply User",
+            content="Replying with a quote.",
+            reply=FakeReply(
+                username="Quoted User",
+                color_index=1,
+                content="The original message",
+                entities=[{"type": "bold", "offset": 4, "length": 8}],
+            ),
+        ),
+        "date_time_entity": solo(
+            color_index=1,
+            username="Time User",
+            content="Meeting tomorrow at noon",
+            entities=[{"type": "date_time", "offset": 8, "length": 8}],
+        ),
+        "reply_quote_dark": solo(
+            color_index=4,
+            username="Reply User",
+            content="Replying with a quote.",
+            theme="dark",
+            reply=FakeReply(
+                username="Quoted User",
+                color_index=1,
+                content="The original message",
+                entities=[{"type": "bold", "offset": 4, "length": 8}],
+            ),
+        ),
+        "reply_plain_long": reply_case(
+            FakeReply(REPLY_LONG, username="Quoted User", color_index=1,
+                      entities=[ent(REPLY_LONG, "bold text", "bold")])
+        ),
+        "reply_quote_long": reply_case(
+            FakeReply(REPLY_LONG, username="Quoted User", color_index=1,
+                      entities=[ent(REPLY_LONG, "bold text", "bold")],
+                      is_quote=True)
+        ),
+        "reply_plain_short": reply_case(
+            FakeReply("fits fine", username="Quoted User", color_index=2)
+        ),
+        "reply_plain_link": reply_case(
+            FakeReply(REPLY_URL, username="Quoted User", color_index=3,
+                      entities=[ent(REPLY_URL, "https://example.com/a/very/long/path/that/keeps/going/and/going", "url")])
+        ),
+        "reply_quote_link": reply_case(
+            FakeReply(REPLY_URL, username="Quoted User", color_index=3,
+                      entities=[ent(REPLY_URL, "https://example.com/a/very/long/path/that/keeps/going/and/going", "url")],
+                      is_quote=True)
+        ),
+        "reply_plain_mono": reply_case(
+            FakeReply("run cargo build --release now", username="Quoted User",
+                      entities=[ent("run cargo build --release now", "cargo build", "code")])
+        ),
+        "reply_plain_spoiler_cut": reply_case(
+            FakeReply(REPLY_SPOILER, username="Quoted User", color_index=5,
+                      entities=[ent(REPLY_SPOILER, "secret " * 20, "spoiler")])
+        ),
+        "reply_plain_emoji_cut": reply_case(
+            FakeReply("👨‍👩‍👧‍👦" * 40, username="Quoted User", color_index=6)
+        ),
+        "reply_plain_rtl": reply_case(
+            FakeReply("שלום עולם " * 20, username="Quoted User", color_index=0)
+        ),
+        "reply_plain_newlines": reply_case(
+            FakeReply("line one\nline two\nline three", username="Quoted User")
+        ),
+        "reply_plain_cyrillic": reply_case(
+            FakeReply("Привіт, це дуже довге повідомлення, яке не поміститься в один рядок бульбашки",
+                      username="Максим", color_index=2,
+                      entities=[ent("Привіт, це дуже довге повідомлення, яке не поміститься в один рядок бульбашки", "Привіт", "bold")])
+        ),
+        "reply_plain_long_author": reply_case(
+            FakeReply("short", username="An extremely long display name that should not stretch the bubble " * 2)
+        ),
+        "reply_plain_dark": reply_case(
+            FakeReply(REPLY_LONG, username="Quoted User", color_index=1), theme="dark"
         ),
     }
 
